@@ -1,16 +1,167 @@
-use bytes::{Bytes, BytesMut};
+use std::string::FromUtf8Error;
+
+use bytes::{Buf, Bytes, BytesMut};
 
 pub struct Frame {
-    pub command: String,
+    pub command: Command,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
 }
 
-#[derive(Debug)]
-pub struct FrameError;
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Message,
+}
 
+impl TryFrom<String> for Command {
+    type Error = FrameError;
+
+    fn try_from(value: String) -> Result<Self, FrameError> {
+        match value.as_str() {
+            "MESSAGE" => Ok(Command::Message),
+            s => Err(FrameError {
+                kind: FrameErrorKind::InvalidCommand,
+                message: format!("Unrecognised STOMP command: {}", s),
+            }),
+        }
+    }
+}
+
+impl Frame {
+    /// Parse STOMP frame bytes into a `Frame`
+    ///
+    /// `buf` is assumed to be a complete STOMP frame, ending in a single null
+    /// byte.
+    ///
+    /// The protocol's basic structure is:
+    /// 1. A command terminated by a newline.
+    /// 2. Zero or more key:value headers, terminated by newlines.
+    /// 3. A blank line.
+    /// 4. A body containing arbitrary bytes.
+    /// 5. A null byte terminating the frame.
+    pub fn from_buffer(mut buf: BytesMut) -> Result<Self, FrameError> {
+        let command_bytes = split_at_byte(&mut buf, b'\n', false)?;
+        let command = String::from_utf8(command_bytes.to_vec())?;
+        println!("Command: {}", command);
+
+        let mut headers: Vec<(String, String)> = Vec::new();
+
+        while buf.first() != Some(&b'\n') {
+            let key_bytes = split_at_byte(&mut buf, b':', false)?;
+            let key = String::from_utf8(key_bytes.to_vec())?;
+            let value_bytes = split_at_byte(&mut buf, b'\n', false)?;
+            let value = String::from_utf8(value_bytes.to_vec())?;
+            println!("Header: ({}, {})", key, value);
+            headers.push((key, value));
+        }
+
+        check_and_skip_byte(&mut buf, b'\n')?;
+
+        Ok(Frame {
+            command: Command::try_from(command)?,
+            headers,
+            // Trim final null byte
+            body: buf.copy_to_bytes(buf.len().saturating_sub(1)),
+        })
+    }
+}
+
+/// Split frame buffer at a given byte value
+///
+/// If value is found, splits off `buf` at the value index. If `include_value`,
+/// the value is included at the end of the first part. Otherwise, the value
+/// byte does not appear in either part.
+/// Returns `FrameError` if byte is not found
+fn split_at_byte(
+    buf: &mut BytesMut,
+    value: u8,
+    include_value: bool,
+) -> Result<BytesMut, FrameError> {
+    if let Some(n) = buf.iter().position(|b| *b == value) {
+        if include_value {
+            return Ok(buf.split_to(n + 1));
+        } else {
+            let mut left = buf.split_to(n + 1);
+            left.truncate(left.len().saturating_sub(1));
+            return Ok(left);
+        }
+    }
+
+    Err(FrameError {
+        kind: FrameErrorKind::MissingExpectedByte,
+        message: format!("Could not find byte {} in buffer", value),
+    })
+}
+
+fn check_and_skip_byte(buf: &mut BytesMut, value: u8) -> Result<(), FrameError> {
+    if buf.is_empty() {
+        return Err(FrameError {
+            kind: FrameErrorKind::UnexpectedEmptyBuffer,
+            message: String::from("Buffer should not be empty"),
+        });
+    }
+    let b = buf.split_to(1)[0];
+
+    if b != value {
+        return Err(FrameError {
+            kind: FrameErrorKind::MissingExpectedByte,
+            message: format!("Could not find byte {} in buffer", value),
+        });
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct FrameError {
+    kind: FrameErrorKind,
+    message: String,
+}
+
+#[derive(Debug)]
+enum FrameErrorKind {
+    InvalidUtf8,
+    InvalidCommand,
+    MissingExpectedByte,
+    UnexpectedEmptyBuffer,
+}
+
+impl From<FromUtf8Error> for FrameError {
+    fn from(value: FromUtf8Error) -> Self {
+        use FrameErrorKind::*;
+
+        FrameError {
+            kind: InvalidUtf8,
+            message: value.to_string(),
+        }
+    }
+}
+
+/// Attempts to parse a STOMP frame from the provided buffer
+///
+/// Returns `Ok(None)` if there is only an incomplete frame.
+/// Otherwise, the first frame found is returned and trimmed from the buffer.
 pub fn parse_frame(buffer: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
-    unimplemented!()
+    if let Some(n) = check_full_frame_size(buffer) {
+        let frame_buf = buffer.split_to(n + 1);
+        Ok(Some(Frame::from_buffer(frame_buf)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Check if buffer contains a full STOMP frame
+///
+/// If so, returns `Some(n)` where `n` is the byte offset of the frame end.
+/// Otherwise returns `None`.
+fn check_full_frame_size(buffer: &BytesMut) -> Option<usize> {
+    for (i, b) in buffer.iter().enumerate() {
+        if *b == b'\0' {
+            return Some(i);
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -23,7 +174,7 @@ mod tests {
 
         let frame = parse_frame(&mut buffer).unwrap().unwrap();
 
-        assert_eq!(frame.command, "MESSAGE");
+        assert_eq!(frame.command, Command::Message);
         assert_eq!(
             frame.headers,
             vec![("message-id".to_string(), "abc123".to_string())]
