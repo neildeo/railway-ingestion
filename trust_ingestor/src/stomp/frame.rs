@@ -2,6 +2,7 @@ use std::string::FromUtf8Error;
 
 use bytes::{Buf, Bytes, BytesMut};
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub command: Command,
     pub headers: Vec<Header>,
@@ -180,11 +181,15 @@ mod tests {
     fn parses_complete_frame() {
         let mut buffer = BytesMut::from(&b"MESSAGE\nmessage-id:abc123\n\nhello\0"[..]);
 
-        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+        let actual = parse_frame(&mut buffer).unwrap().unwrap();
 
-        assert_eq!(frame.command, Command::Message);
-        assert_eq!(frame.headers, vec![Header::MessageId("abc123".to_string())]);
-        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        let expected = Frame {
+            command: Command::Message,
+            headers: vec![Header::MessageId("abc123".to_string())],
+            body: Bytes::from_static(b"hello"),
+        };
+
+        assert_eq!(actual, expected);
         assert!(buffer.is_empty());
     }
 
@@ -201,7 +206,9 @@ mod tests {
         let mut buffer = BytesMut::from(&b"MESSAGE\n\nfirst\0MESSAGE\n\nsecond\0"[..]);
 
         let first = parse_frame(&mut buffer).unwrap().unwrap();
+
         assert_eq!(first.body, Bytes::from_static(b"first"));
+        assert_eq!(buffer.as_ref(), b"MESSAGE\n\nsecond\0");
 
         let second = parse_frame(&mut buffer).unwrap().unwrap();
         assert_eq!(second.body, Bytes::from_static(b"second"));
