@@ -4,13 +4,21 @@ use bytes::{Buf, Bytes, BytesMut};
 
 pub struct Frame {
     pub command: Command,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<Header>,
     pub body: Bytes,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Message,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Header {
+    MessageId(String),
+    ContentLength(usize),
+    HeartBeat(u64, u64),
+    Custom(String, String),
 }
 
 impl TryFrom<String> for Command {
@@ -44,7 +52,7 @@ impl Frame {
         let command = String::from_utf8(command_bytes.to_vec())?;
         println!("Command: {}", command);
 
-        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut headers = Vec::new();
 
         while buf.first() != Some(&b'\n') {
             let key_bytes = split_at_byte(&mut buf, b':', false)?;
@@ -52,7 +60,7 @@ impl Frame {
             let value_bytes = split_at_byte(&mut buf, b'\n', false)?;
             let value = String::from_utf8(value_bytes.to_vec())?;
             println!("Header: ({}, {})", key, value);
-            headers.push((key, value));
+            headers.push(Header::Custom(key, value));
         }
 
         check_and_skip_byte(&mut buf, b'\n')?;
@@ -175,10 +183,7 @@ mod tests {
         let frame = parse_frame(&mut buffer).unwrap().unwrap();
 
         assert_eq!(frame.command, Command::Message);
-        assert_eq!(
-            frame.headers,
-            vec![("message-id".to_string(), "abc123".to_string())]
-        );
+        assert_eq!(frame.headers, vec![Header::MessageId("abc123".to_string())]);
         assert_eq!(frame.body, Bytes::from_static(b"hello"));
         assert!(buffer.is_empty());
     }
@@ -202,5 +207,183 @@ mod tests {
         assert_eq!(second.body, Bytes::from_static(b"second"));
 
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn parses_typed_content_length() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:5\n\nhello\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::ContentLength(5)]
+        ));
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+    }
+
+    #[test]
+    fn rejects_non_numeric_content_length() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:banana\n\nhello\0"[..]);
+
+        assert!(parse_frame(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn parses_heartbeat_header() {
+        let mut buffer = BytesMut::from(&b"CONNECTED\nheart-beat:10000,5000\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::HeartBeat(10000, 5000)]
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_heartbeat_header() {
+        let mut buffer = BytesMut::from(&b"CONNECTED\nheart-beat:10000,banana\n\n\0"[..]);
+
+        assert!(parse_frame(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn preserves_custom_headers() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\nx-custom:some-value\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::Custom(name, value)]
+                if name == "x-custom" && value == "some-value"
+        ));
+    }
+
+    #[test]
+    fn content_length_allows_embedded_null_bytes() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:5\n\nab\0cd\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.body, Bytes::from_static(b"ab\0cd"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn content_length_requires_terminating_null() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:5\n\nhello"[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), b"MESSAGE\ncontent-length:5\n\nhello");
+    }
+
+    #[test]
+    fn content_length_rejects_wrong_terminator() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:5\n\nhelloX\0"[..]);
+
+        assert!(parse_frame(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn zero_content_length_allows_empty_body() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:0\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(frame.body.is_empty());
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn accepts_crlf_line_endings() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\r\nmessage-id:abc\r\n\r\nhello\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn content_length_preserves_subsequent_frame() {
+        let mut buffer =
+            BytesMut::from(&b"MESSAGE\ncontent-length:3\n\na\0b\0MESSAGE\n\nnext\0"[..]);
+
+        let first = parse_frame(&mut buffer).unwrap().unwrap();
+        assert_eq!(first.body, Bytes::from_static(b"a\0b"));
+
+        let second = parse_frame(&mut buffer).unwrap().unwrap();
+        assert_eq!(second.body, Bytes::from_static(b"next"));
+
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn decodes_escaped_header_value() {
+        let mut buffer =
+            BytesMut::from(&b"MESSAGE\nx-custom:hello\\cworld\\nnext\\rline\\\\end\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::Custom(name, value)]
+                if name == "x-custom"
+                    && value == "hello:world\nnext\rline\\end"
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_header_escape() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\nx-custom:hello\\tworld\n\n\0"[..]);
+
+        assert!(parse_frame(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn connect_headers_do_not_decode_escapes() {
+        let mut buffer = BytesMut::from(&b"CONNECTED\nx-custom:hello\\cworld\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::Custom(name, value)]
+                if name == "x-custom" && value == r"hello\cworld"
+        ));
+    }
+
+    #[test]
+    fn preserves_duplicate_headers_in_order() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\nx-key:first\nx-key:second\n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [
+                Header::Custom(first_name, first_value),
+                Header::Custom(second_name, second_value)
+            ]
+            if first_name == "x-key"
+                && first_value == "first"
+                && second_name == "x-key"
+                && second_value == "second"
+        ));
+    }
+
+    #[test]
+    fn preserves_header_whitespace() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\nx-key:  some value  \n\n\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert!(matches!(
+            frame.headers.as_slice(),
+            [Header::Custom(name, value)]
+                if name == "x-key" && value == "  some value  "
+        ));
     }
 }
