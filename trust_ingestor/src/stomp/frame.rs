@@ -717,4 +717,39 @@ mod tests {
                 if name == "x-key" && value == "  some value  "
         ));
     }
+
+    #[test]
+    fn incomplete_after_complete_header_does_not_consume_buffer() {
+        let input = b"MESSAGE\nmessage-id:abc123\n";
+        let mut buffer = BytesMut::from(&input[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), input);
+    }
+
+    #[test]
+    fn incomplete_after_header_with_partial_crlf_does_not_consume_buffer() {
+        let input = b"MESSAGE\r\nmessage-id:abc123\r\n\r";
+        let mut buffer = BytesMut::from(&input[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), input);
+    }
+
+    #[test]
+    fn incomplete_after_command_does_not_consume_buffer() {
+        let input = b"MESSAGE\n";
+        let mut buffer = BytesMut::from(&input[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), input);
+    }
+
+    #[test]
+    fn rejects_header_without_colon_even_if_next_header_has_one() {
+        let input = b"MESSAGE\nmalformed-header\nx-valid:value\n\n\0";
+        let mut buffer = BytesMut::from(&input[..]);
+
+        assert!(parse_frame(&mut buffer).is_err());
+    }
 }
