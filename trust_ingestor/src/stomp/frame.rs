@@ -22,6 +22,7 @@ enum FrameErrorKind {
     InvalidCommand,
     MissingExpectedByte,
     UnexpectedEmptyBuffer,
+    UnexpectedEOL,
     MalformedHeartbeat,
     MalformedString,
 }
@@ -254,32 +255,26 @@ fn check_and_skip_line_ending(buf: &mut &[u8]) -> Result<()> {
 /// Check whether buffer begins with a line ending
 ///
 /// Returns an error if buffer ends unexpectedly
-fn starts_with_line_ending(buf: &&[u8]) -> Result<bool> {
+fn starts_with_line_ending(buf: &[u8]) -> Result<Option<bool>> {
     if buf.is_empty() {
-        return Err(FrameError {
-            kind: FrameErrorKind::UnexpectedEmptyBuffer,
-            message: "".to_string(),
-        });
+        return Ok(None);
     }
 
     match buf[0] {
-        b'\n' => Ok(true),
+        b'\n' => Ok(Some(true)),
         b'\r' => {
             if buf.len() == 1 {
-                return Err(FrameError {
-                    kind: FrameErrorKind::UnexpectedEmptyBuffer,
-                    message: "Carriage return with no subsequent line feed".to_string(),
-                });
+                return Ok(None);
             }
 
             let expected_newline = buf[1];
             if expected_newline == b'\n' {
-                Ok(true)
+                Ok(Some(true))
             } else {
-                Ok(false)
+                Ok(Some(false))
             }
         }
-        _ => Ok(false),
+        _ => Ok(Some(false)),
     }
 }
 // ============================================================================
@@ -362,8 +357,20 @@ fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
 ///
 /// This handles header variant parsing as well as escapes.
 /// The line ending at the end of the header is consumed.
+/// Errors if a line ending is found within before the colon,
+/// which indicates a malformed header.
 fn parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Header> {
     let key_bytes = split_at_byte(buf, b':', false)?;
+    if scan_for_line_ending(&key_bytes) {
+        return Err(FrameError {
+            kind: FrameErrorKind::UnexpectedEOL,
+            message: format!(
+                "Header key {} should not contain EOL",
+                buf_to_string(key_bytes, false)?
+            ),
+        });
+    }
+
     let value_bytes = split_at_line_ending(buf)?;
     let key = buf_to_string(key_bytes, decode_escapes)?;
 
@@ -464,7 +471,16 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
 
     let mut headers = Vec::new();
 
-    while !starts_with_line_ending(&cursor)? {
+    loop {
+        let line_ending_detected = match starts_with_line_ending(cursor)? {
+            Some(x) => x,
+            None => return Ok(None),
+        };
+
+        if line_ending_detected {
+            break;
+        }
+
         if let Some(header) = try_parse_header(&mut cursor, decode_escapes)? {
             eprintln!("Header: {:?}", header);
             headers.push(header);
@@ -473,7 +489,7 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         }
     }
 
-    // Headers section is complete; consume line ending
+    // Headers section is complete and line ending exists; consume line ending
     check_and_skip_line_ending(&mut cursor)?;
 
     // Check for content-length header
