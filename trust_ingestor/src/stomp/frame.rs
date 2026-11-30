@@ -22,7 +22,6 @@ enum FrameErrorKind {
     InvalidCommand,
     MissingExpectedByte,
     UnexpectedEmptyBuffer,
-    UnexpectedEOL,
     MalformedHeartbeat,
     MalformedString,
 }
@@ -87,27 +86,25 @@ PARSER UTILITIES
 
 Functions for manipulating buffers as part of parsing
 */
+/// Take a line from the provided cursor
+///
+/// A line is ended by LF or CRLF. Returns `None` and leaves `cursor` unchanged
+/// if a full line is not available. The line ending is consumed and not
+/// included in the returned slice.
+fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let pos = cursor.iter().position(|&b| b == b'\n')?;
+
+    let line = &cursor[..pos];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+
+    cursor.advance(pos + 1);
+
+    Some(line)
+}
 
 /// Check if buffer contains specified byte values
 fn scan_for_byte(buf: &[u8], value: u8) -> bool {
     buf.contains(&value)
-}
-
-/// Check if buffer contains a LF or CRLF
-fn scan_for_line_ending(buf: &[u8]) -> bool {
-    let mut it = buf.iter().peekable();
-    while let Some(c) = it.next() {
-        if *c == b'\n' {
-            return true;
-        }
-        if *c == b'\r'
-            && let Some(b'\n') = it.peek()
-        {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Split frame buffer at a given byte value
@@ -132,53 +129,6 @@ fn split_at_byte(buf: &mut &[u8], value: u8, include_value: bool) -> Result<Byte
         kind: FrameErrorKind::MissingExpectedByte,
         message: format!("Could not find byte {} in buffer", value),
     })
-}
-
-/// Split frame buffer at line ending
-///
-/// If LF or CRLF is found, splits off `buf` at the value index.
-/// The line ending does not appear in either part, it is discarded.
-/// Returns `FrameError` if byte is not found
-fn split_at_line_ending(buf: &mut &[u8]) -> Result<Bytes> {
-    // Detect position of CRLF
-    let mut cr_pos: Option<usize> = None;
-    let mut crlf_used = false;
-    let mut it = buf.iter().enumerate().peekable();
-    while let Some((i, c)) = it.next() {
-        if *c == b'\n' {
-            cr_pos = Some(i);
-            break;
-        }
-        if *c == b'\r'
-            && let Some((_, b'\n')) = it.peek()
-        {
-            cr_pos = Some(i);
-            crlf_used = true;
-            break;
-        }
-    }
-
-    if cr_pos.is_none() {
-        return Err(FrameError {
-            kind: FrameErrorKind::MissingExpectedByte,
-            message: "Expected line ending but none found".to_string(),
-        });
-    }
-
-    let n = cr_pos.unwrap();
-
-    match crlf_used {
-        false => {
-            let mut left = buf.copy_to_bytes(n + 1);
-            left.truncate(left.len().saturating_sub(1));
-            return Ok(left);
-        }
-        true => {
-            let mut left = buf.copy_to_bytes(n + 2);
-            left.truncate(left.len().saturating_sub(2));
-            return Ok(left);
-        }
-    }
 }
 
 /// Check next byte, then consume it
@@ -206,50 +156,6 @@ fn check_and_skip_byte(buf: &mut &[u8], value: u8) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn check_and_skip_line_ending(buf: &mut &[u8]) -> Result<()> {
-    if buf.is_empty() {
-        return Err(FrameError {
-            kind: FrameErrorKind::UnexpectedEmptyBuffer,
-            message: String::from("Buffer should not be empty"),
-        });
-    }
-    let b = buf[0];
-    buf.advance(1);
-
-    match b {
-        b'\n' => Ok(()),
-        b'\r' => {
-            if buf.is_empty() {
-                return Err(FrameError {
-                    kind: FrameErrorKind::UnexpectedEmptyBuffer,
-                    message: String::from("Buffer should not be empty"),
-                });
-            }
-            let expected_newline = buf[0];
-            buf.advance(1);
-            match expected_newline {
-                b'\n' => Ok(()),
-                _ => Err(FrameError {
-                    kind: FrameErrorKind::MissingExpectedByte,
-                    message: format!(
-                        "Expected byte {} in buffer, but got {}",
-                        b'\n', expected_newline
-                    ),
-                }),
-            }
-        }
-        _ => Err(FrameError {
-            kind: FrameErrorKind::MissingExpectedByte,
-            message: format!("Expected line ending (LF or CRLF) in buffer, but got {}", b),
-        }),
-    }
-
-    // return Err(FrameError {
-    //         kind: FrameErrorKind::MissingExpectedByte,
-    //         message: format!("Expected byte {} in buffer, but got {}", value, b),
-    //     });
 }
 
 /// Check whether buffer begins with a line ending
@@ -285,15 +191,15 @@ PARSER COMPONENTS
 Functions for parsing pieces of a full frame, or checking frame characteristics
 */
 
-/// Convert a bytes buffer into a string
+/// Convert a byte buffer into a string
 ///
 /// Handles the allowed escape characters in STOMP headers:
 /// - \r (octet 92 and 114) translates to carriage return (octet 13)
 /// - \n (octet 92 and 110) translates to line feed (octet 10)
 /// - \c (octet 92 and 99) translates to : (octet 58)
 /// - \\ (octet 92 and 92) translates to \ (octet 92)
-fn buf_to_string(buf: Bytes, decode_escapes: bool) -> Result<String> {
-    let raw_string = String::from_utf8(buf.to_vec())?;
+fn buf_to_string(buf: impl AsRef<[u8]>, decode_escapes: bool) -> Result<String> {
+    let raw_string = String::from_utf8(buf.as_ref().to_vec())?;
 
     if decode_escapes {
         let mut escaped = String::new();
@@ -332,57 +238,48 @@ fn buf_to_string(buf: Bytes, decode_escapes: bool) -> Result<String> {
     }
 }
 
-/// Parse command of frame, assuming the command section is complete
-/// The line ending at the end of the section is consumed.
-fn parse_command(buf: &mut &[u8]) -> Result<Command> {
-    let command_bytes = split_at_line_ending(buf)?;
-    let command = String::from_utf8(command_bytes.to_vec())?;
-
-    command.try_into()
-}
-
 /// Attempt to parse the frame command
 ///
 /// Returns `None` if the command section is incomplete.
 /// The line ending at the end of the section is consumed.
 fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
-    if scan_for_line_ending(buf) {
-        parse_command(buf).map(Some)
-    } else {
-        Ok(None)
-    }
+    let command_bytes = match take_line(buf) {
+        Some(x) => x,
+        None => return Ok(None),
+    };
+
+    (String::from_utf8(command_bytes.to_vec())?)
+        .try_into()
+        .map(Some)
 }
 
-/// Parse a single frame header, assuming it is complete
+/// Attempt to parse a frame header
 ///
+/// Returns `None` if the header at the front of `buf` is incomplete
 /// This handles header variant parsing as well as escapes.
 /// The line ending at the end of the header is consumed.
 /// Errors if a line ending is found within before the colon,
 /// which indicates a malformed header.
-fn parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Header> {
-    let key_bytes = split_at_byte(buf, b':', false)?;
-    if scan_for_line_ending(&key_bytes) {
-        return Err(FrameError {
-            kind: FrameErrorKind::UnexpectedEOL,
-            message: format!(
-                "Header key {} should not contain EOL",
-                buf_to_string(key_bytes, false)?
-            ),
-        });
-    }
+fn try_parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Option<Header>> {
+    let mut header_bytes = match take_line(buf) {
+        Some(x) => x,
+        None => return Ok(None),
+    };
 
-    let value_bytes = split_at_line_ending(buf)?;
+    let key_bytes = split_at_byte(&mut header_bytes, b':', false)?;
+
+    let value_bytes = header_bytes;
     let key = buf_to_string(key_bytes, decode_escapes)?;
 
     match key.as_str() {
-        "message-id" => Ok(Header::MessageId(buf_to_string(
+        "message-id" => Ok(Some(Header::MessageId(buf_to_string(
             value_bytes,
             decode_escapes,
-        )?)),
+        )?))),
         "content-length" => {
             let value_str = buf_to_string(value_bytes, decode_escapes)?;
             let value = value_str.parse::<usize>()?;
-            Ok(Header::ContentLength(value))
+            Ok(Some(Header::ContentLength(value)))
         }
         "heart-beat" => {
             let value = buf_to_string(value_bytes, decode_escapes)?;
@@ -390,23 +287,15 @@ fn parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Header> {
                 kind: FrameErrorKind::MalformedHeartbeat,
                 message: format!("Invalid heartbeat specification: {}", value),
             })?;
-            Ok(Header::HeartBeat(x.parse::<u64>()?, y.parse::<u64>()?))
+            Ok(Some(Header::HeartBeat(
+                x.parse::<u64>()?,
+                y.parse::<u64>()?,
+            )))
         }
-        _ => Ok(Header::Custom(
+        _ => Ok(Some(Header::Custom(
             key,
             buf_to_string(value_bytes, decode_escapes)?,
-        )),
-    }
-}
-
-/// Attempt to parse a frame header
-///
-/// Returns `None` if the header at the front of `buf` is incomplete
-fn try_parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Option<Header>> {
-    if scan_for_line_ending(buf) {
-        parse_header(buf, decode_escapes).map(Some)
-    } else {
-        Ok(None)
+        ))),
     }
 }
 
@@ -417,7 +306,7 @@ fn try_parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Option<Head
 ///
 /// If `buf` is shorter than the specified length, or there is no terminating
 /// null bytes, returns `Ok(None)`.
-fn parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<Bytes>> {
+fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<Bytes>> {
     if let Some(n) = content_length {
         if buf.len() < n {
             return Ok(None);
@@ -489,8 +378,8 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         }
     }
 
-    // Headers section is complete and line ending exists; consume line ending
-    check_and_skip_line_ending(&mut cursor)?;
+    // The next line marks the end of the headers and must be blank
+    take_line(&mut cursor).expect("Header terminator already verified");
 
     // Check for content-length header
     let content_length = headers.iter().find_map(|h| match h {
@@ -498,7 +387,7 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         _ => None,
     });
 
-    let body = parse_body(&mut cursor, content_length)?;
+    let body = try_parse_body(&mut cursor, content_length)?;
 
     match body {
         Some(body) => {
