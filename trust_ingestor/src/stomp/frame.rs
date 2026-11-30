@@ -1,31 +1,62 @@
-use std::string::FromUtf8Error;
+use std::{num::ParseIntError, string::FromUtf8Error};
 
 use bytes::{Buf, Bytes, BytesMut};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
-    pub command: Command,
-    pub headers: Vec<Header>,
-    pub body: Bytes,
+    command: Command,
+    headers: Vec<Header>,
+    body: Bytes,
 }
+
+#[derive(Debug)]
+pub struct FrameError {
+    kind: FrameErrorKind,
+    message: String,
+}
+
+#[derive(Debug)]
+enum FrameErrorKind {
+    InvalidUtf8,
+    InvalidContentLength,
+    InvalidCommand,
+    MissingExpectedByte,
+    UnexpectedEmptyBuffer,
+}
+
+impl From<FromUtf8Error> for FrameError {
+    fn from(value: FromUtf8Error) -> Self {
+        use FrameErrorKind::*;
+
+        FrameError {
+            kind: InvalidUtf8,
+            message: value.to_string(),
+        }
+    }
+}
+
+impl From<ParseIntError> for FrameError {
+    fn from(value: ParseIntError) -> Self {
+        use FrameErrorKind::*;
+
+        FrameError {
+            kind: InvalidContentLength,
+            message: value.to_string(),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, FrameError>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Message,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Header {
-    MessageId(String),
-    ContentLength(usize),
-    HeartBeat(u64, u64),
-    Custom(String, String),
-}
-
 impl TryFrom<String> for Command {
     type Error = FrameError;
 
-    fn try_from(value: String) -> Result<Self, FrameError> {
+    fn try_from(value: String) -> Result<Self> {
         match value.as_str() {
             "MESSAGE" => Ok(Command::Message),
             s => Err(FrameError {
@@ -36,43 +67,29 @@ impl TryFrom<String> for Command {
     }
 }
 
-impl Frame {
-    /// Parse STOMP frame bytes into a `Frame`
-    ///
-    /// `buf` is assumed to be a complete STOMP frame, ending in a single null
-    /// byte.
-    ///
-    /// The protocol's basic structure is:
-    /// 1. A command terminated by a newline.
-    /// 2. Zero or more key:value headers, terminated by newlines.
-    /// 3. A blank line.
-    /// 4. A body containing arbitrary bytes.
-    /// 5. A null byte terminating the frame.
-    pub fn from_buffer(mut buf: BytesMut) -> Result<Self, FrameError> {
-        let command_bytes = split_at_byte(&mut buf, b'\n', false)?;
-        let command = String::from_utf8(command_bytes.to_vec())?;
-        println!("Command: {}", command);
+#[derive(Debug, PartialEq, Eq)]
+enum Header {
+    MessageId(String),
+    ContentLength(usize),
+    HeartBeat(u64, u64),
+    Custom(String, String),
+}
 
-        let mut headers = Vec::new();
+/*
+PARSER UTILITIES
 
-        while buf.first() != Some(&b'\n') {
-            let key_bytes = split_at_byte(&mut buf, b':', false)?;
-            let key = String::from_utf8(key_bytes.to_vec())?;
-            let value_bytes = split_at_byte(&mut buf, b'\n', false)?;
-            let value = String::from_utf8(value_bytes.to_vec())?;
-            println!("Header: ({}, {})", key, value);
-            headers.push(Header::Custom(key, value));
+Functions for manipulating buffers as part of parsing
+*/
+
+/// Check if buffer contains specified byte value
+fn scan_for_byte(buf: &BytesMut, value: u8) -> bool {
+    for b in buf {
+        if *b == value {
+            return true;
         }
-
-        check_and_skip_byte(&mut buf, b'\n')?;
-
-        Ok(Frame {
-            command: Command::try_from(command)?,
-            headers,
-            // Trim final null byte
-            body: buf.copy_to_bytes(buf.len().saturating_sub(1)),
-        })
     }
+
+    false
 }
 
 /// Split frame buffer at a given byte value
@@ -81,11 +98,7 @@ impl Frame {
 /// the value is included at the end of the first part. Otherwise, the value
 /// byte does not appear in either part.
 /// Returns `FrameError` if byte is not found
-fn split_at_byte(
-    buf: &mut BytesMut,
-    value: u8,
-    include_value: bool,
-) -> Result<BytesMut, FrameError> {
+fn split_at_byte(buf: &mut BytesMut, value: u8, include_value: bool) -> Result<BytesMut> {
     if let Some(n) = buf.iter().position(|b| *b == value) {
         if include_value {
             return Ok(buf.split_to(n + 1));
@@ -102,7 +115,14 @@ fn split_at_byte(
     })
 }
 
-fn check_and_skip_byte(buf: &mut BytesMut, value: u8) -> Result<(), FrameError> {
+/// Check next byte, then consume it
+///
+/// Check if the next (i.e. first) byte in the provided
+/// buffer matches `value`. If so, consume the byte.
+///
+/// This is used for section delimiters, colons in key-value
+/// pairs, and the like.
+fn check_and_skip_byte(buf: &mut BytesMut, value: u8) -> Result<()> {
     if buf.is_empty() {
         return Err(FrameError {
             kind: FrameErrorKind::UnexpectedEmptyBuffer,
@@ -121,41 +141,142 @@ fn check_and_skip_byte(buf: &mut BytesMut, value: u8) -> Result<(), FrameError> 
     Ok(())
 }
 
-#[derive(Debug)]
-pub struct FrameError {
-    kind: FrameErrorKind,
-    message: String,
+/* ============================================================================
+PARSER COMPONENTS
+
+Functions for parsing pieces of a full frame, or checking frame characteristics
+*/
+
+/// Convert a bytes buffer into a string
+fn buf_to_string(buf: BytesMut) -> Result<String> {
+    String::from_utf8(buf.to_vec()).map_err(Into::into)
 }
 
-#[derive(Debug)]
-enum FrameErrorKind {
-    InvalidUtf8,
-    InvalidCommand,
-    MissingExpectedByte,
-    UnexpectedEmptyBuffer,
+/// Parse command of frame, assuming the command section is complete
+/// The newline at the end of the section is consumed.
+fn parse_command(buf: &mut BytesMut) -> Result<Command> {
+    let command_bytes = split_at_byte(buf, b'\n', false)?;
+    let command = String::from_utf8(command_bytes.to_vec())?;
+
+    command.try_into()
 }
 
-impl From<FromUtf8Error> for FrameError {
-    fn from(value: FromUtf8Error) -> Self {
-        use FrameErrorKind::*;
-
-        FrameError {
-            kind: InvalidUtf8,
-            message: value.to_string(),
-        }
+/// Attempt to parse the frame command
+///
+/// Returns `None` if the command section is incomplete.
+/// The newline at the end of the section is consumed.
+fn try_parse_command(buf: &mut BytesMut) -> Result<Option<Command>> {
+    if scan_for_byte(buf, b'\n') {
+        parse_command(buf).map(Some)
+    } else {
+        Ok(None)
     }
 }
+
+/// Parse a single frame header, assuming it is complete
+///
+/// This handles header variant parsing as well as escapes.
+/// The newline at the end of the header is consumed.
+/// TODO: escapes
+fn parse_header(buf: &mut BytesMut) -> Result<Header> {
+    let key_bytes = split_at_byte(buf, b':', false)?;
+    let value_bytes = split_at_byte(buf, b'\n', false)?;
+    let key = buf_to_string(key_bytes)?;
+
+    match key.as_str() {
+        "message-id" => Ok(Header::MessageId(buf_to_string(value_bytes)?)),
+        "content-length" => {
+            let value_str = buf_to_string(value_bytes)?;
+            let value = value_str.parse::<usize>()?;
+            Ok(Header::ContentLength(value))
+        }
+        _ => Ok(Header::Custom(key, buf_to_string(value_bytes)?)),
+    }
+}
+
+/// Attempt to parse a frame header
+///
+/// Returns `None` if the header at the front of `buf` is incomplete
+fn try_parse_header(buf: &mut BytesMut) -> Result<Option<Header>> {
+    if scan_for_byte(buf, b'\n') {
+        parse_header(buf).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Parse frame body
+///
+/// If `content_length` is `Some`, returns a `Bytes` of the specified
+/// length. Otherwise, reads up to a terminating null byte.
+///
+/// If `buf` is shorter than the specified length, or there is no terminating
+/// null bytes, returns `Ok(None)`.
+fn parse_body(buf: &mut BytesMut, content_length: Option<usize>) -> Result<Option<Bytes>> {
+    if let Some(n) = content_length {
+        if buf.len() < n {
+            return Ok(None);
+        } else {
+            let body = buf.split_to(n);
+            return Ok(Some(body.into()));
+        }
+    };
+
+    if scan_for_byte(buf, b'\0') {
+        let body = split_at_byte(buf, b'\0', false)?;
+        return Ok(Some(body.into()));
+    } else {
+        return Ok(None);
+    }
+}
+// ============================================================================
 
 /// Attempts to parse a STOMP frame from the provided buffer
 ///
 /// Returns `Ok(None)` if there is only an incomplete frame.
 /// Otherwise, the first frame found is returned and trimmed from the buffer.
-pub fn parse_frame(buffer: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
-    if let Some(n) = check_full_frame_size(buffer) {
-        let frame_buf = buffer.split_to(n + 1);
-        Ok(Some(Frame::from_buffer(frame_buf)?))
-    } else {
-        Ok(None)
+///
+/// The protocol's basic structure is:
+/// 1. A command terminated by a newline.
+/// 2. Zero or more key:value headers, terminated by newlines.
+/// 3. A blank line.
+/// 4. A body containing arbitrary bytes.
+/// 5. A null byte terminating the frame.
+pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
+    let command = match try_parse_command(buf) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    let mut headers = Vec::new();
+
+    while buf.first().is_some_and(|b| b != &b'\n') {
+        if let Some(header) = try_parse_header(buf)? {
+            headers.push(header);
+        } else {
+            return Ok(None);
+        }
+    }
+
+    // Headers section is complete; consume newline
+    check_and_skip_byte(buf, b'\n')?;
+
+    // Check for content-length header
+    let content_length = headers.iter().find_map(|h| match h {
+        Header::ContentLength(n) => Some(*n),
+        _ => None,
+    });
+
+    let body = parse_body(buf, content_length)?;
+
+    match body {
+        Some(body) => Ok(Some(Frame {
+            command,
+            headers,
+            body,
+        })),
+        None => Ok(None),
     }
 }
 
