@@ -102,35 +102,6 @@ fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(line)
 }
 
-/// Check if buffer contains specified byte values
-fn scan_for_byte(buf: &[u8], value: u8) -> bool {
-    buf.contains(&value)
-}
-
-/// Split frame buffer at a given byte value
-///
-/// If value is found, splits off `buf` at the value index. If `include_value`,
-/// the value is included at the end of the first part. Otherwise, the value
-/// byte does not appear in either part.
-/// Returns `FrameError` if byte is not found
-fn split_at_byte(buf: &mut &[u8], value: u8, include_value: bool) -> Result<Bytes> {
-    if let Some(n) = buf.iter().position(|b| *b == value) {
-        if include_value {
-            let left = buf.copy_to_bytes(n + 1);
-            return Ok(left);
-        } else {
-            let mut left = buf.copy_to_bytes(n + 1);
-            left.truncate(left.len().saturating_sub(1));
-            return Ok(left);
-        }
-    }
-
-    Err(FrameError {
-        kind: FrameErrorKind::MissingExpectedByte,
-        message: format!("Could not find byte {} in buffer", value),
-    })
-}
-
 /// Check next byte, then consume it
 ///
 /// Check if the next (i.e. first) byte in the provided
@@ -198,8 +169,8 @@ Functions for parsing pieces of a full frame, or checking frame characteristics
 /// - \n (octet 92 and 110) translates to line feed (octet 10)
 /// - \c (octet 92 and 99) translates to : (octet 58)
 /// - \\ (octet 92 and 92) translates to \ (octet 92)
-fn buf_to_string(buf: impl AsRef<[u8]>, decode_escapes: bool) -> Result<String> {
-    let raw_string = String::from_utf8(buf.as_ref().to_vec())?;
+fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
+    let raw_string = String::from_utf8(buf.to_vec())?;
 
     if decode_escapes {
         let mut escaped = String::new();
@@ -253,49 +224,51 @@ fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
         .map(Some)
 }
 
-/// Attempt to parse a frame header
+/// Parse a frame header
 ///
-/// Returns `None` if the header at the front of `buf` is incomplete
 /// This handles header variant parsing as well as escapes.
 /// The line ending at the end of the header is consumed.
 /// Errors if a line ending is found within before the colon,
 /// which indicates a malformed header.
-fn try_parse_header(buf: &mut &[u8], decode_escapes: bool) -> Result<Option<Header>> {
-    let mut header_bytes = match take_line(buf) {
-        Some(x) => x,
-        None => return Ok(None),
-    };
+///
+/// This function is guaranteed to be handed a complete line (trimmed of
+/// EOL), i.e. `header_bytes` is never incomplete.
+fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
+    let colon = header_bytes
+        .iter()
+        .position(|&b| b == b':')
+        .ok_or(FrameError {
+            kind: FrameErrorKind::MissingExpectedByte,
+            message: "Header contains no colon separator".to_string(),
+        })?;
 
-    let key_bytes = split_at_byte(&mut header_bytes, b':', false)?;
+    let key_bytes = &header_bytes[..colon];
+    let value_bytes = &header_bytes[colon + 1..];
 
-    let value_bytes = header_bytes;
-    let key = buf_to_string(key_bytes, decode_escapes)?;
+    let key = decode_header_string(key_bytes, decode_escapes)?;
 
     match key.as_str() {
-        "message-id" => Ok(Some(Header::MessageId(buf_to_string(
+        "message-id" => Ok(Header::MessageId(decode_header_string(
             value_bytes,
             decode_escapes,
-        )?))),
+        )?)),
         "content-length" => {
-            let value_str = buf_to_string(value_bytes, decode_escapes)?;
+            let value_str = decode_header_string(value_bytes, decode_escapes)?;
             let value = value_str.parse::<usize>()?;
-            Ok(Some(Header::ContentLength(value)))
+            Ok(Header::ContentLength(value))
         }
         "heart-beat" => {
-            let value = buf_to_string(value_bytes, decode_escapes)?;
+            let value = decode_header_string(value_bytes, decode_escapes)?;
             let (x, y) = value.split_once(',').ok_or(FrameError {
                 kind: FrameErrorKind::MalformedHeartbeat,
                 message: format!("Invalid heartbeat specification: {}", value),
             })?;
-            Ok(Some(Header::HeartBeat(
-                x.parse::<u64>()?,
-                y.parse::<u64>()?,
-            )))
+            Ok(Header::HeartBeat(x.parse::<u64>()?, y.parse::<u64>()?))
         }
-        _ => Ok(Some(Header::Custom(
+        _ => Ok(Header::Custom(
             key,
-            buf_to_string(value_bytes, decode_escapes)?,
-        ))),
+            decode_header_string(value_bytes, decode_escapes)?,
+        )),
     }
 }
 
@@ -323,8 +296,9 @@ fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Opti
         }
     };
 
-    if scan_for_byte(buf, b'\0') {
-        let body = split_at_byte(buf, b'\0', false)?;
+    if let Some(n) = buf.iter().position(|&b| b == b'\0') {
+        let body = buf.copy_to_bytes(n);
+        buf.advance(1); // Consume the terminating null
         Ok(Some(body))
     } else {
         Ok(None)
@@ -361,25 +335,17 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     let mut headers = Vec::new();
 
     loop {
-        let line_ending_detected = match starts_with_line_ending(cursor)? {
-            Some(x) => x,
+        let line = match take_line(&mut cursor) {
+            Some(line) => line,
             None => return Ok(None),
         };
 
-        if line_ending_detected {
+        if line.is_empty() {
             break;
         }
 
-        if let Some(header) = try_parse_header(&mut cursor, decode_escapes)? {
-            eprintln!("Header: {:?}", header);
-            headers.push(header);
-        } else {
-            return Ok(None);
-        }
+        headers.push(parse_header(line, decode_escapes)?);
     }
-
-    // The next line marks the end of the headers and must be blank
-    take_line(&mut cursor).expect("Header terminator already verified");
 
     // Check for content-length header
     let content_length = headers.iter().find_map(|h| match h {
