@@ -15,6 +15,23 @@ fn assert_malformed(input: &[u8]) {
     );
 }
 
+fn assert_limit_exceeded(input: &[u8]) {
+    let mut buffer = BytesMut::from(input);
+
+    let error = parse_frame(&mut buffer).unwrap_err();
+
+    assert!(
+        matches!(error.kind, FrameErrorKind::LimitExceeded),
+        "Expected LimitExceeded, got {error:?}"
+    );
+
+    assert_eq!(
+        buffer.as_ref(),
+        input,
+        "Limit violation unexpectedly consumed input"
+    );
+}
+
 #[test]
 fn parses_complete_frame() {
     let mut buffer = BytesMut::from(&b"MESSAGE\nmessage-id:abc123\n\nhello\0"[..]);
@@ -580,4 +597,142 @@ fn incomplete_length_delimited_body_is_not_malformed() {
 
     assert!(parse_frame(&mut buffer).unwrap().is_none());
     assert_eq!(buffer.as_ref(), input);
+}
+
+#[test]
+fn rejects_oversized_incomplete_command_line() {
+    let input = vec![b'M'; MAX_LINE_LENGTH + 1];
+
+    // No newline has arrived. Nevertheless, this command
+    // can no longer become valid.
+    assert_limit_exceeded(&input);
+}
+
+#[test]
+fn rejects_oversized_header_line() {
+    let mut input = b"MESSAGE\nx:".to_vec();
+    input.extend(vec![b'a'; MAX_LINE_LENGTH - 1]);
+    input.extend_from_slice(b"\n\n\0");
+
+    // The header contains MAX_LINE_LENGTH + 1 bytes
+    // excluding its line terminator.
+    assert_limit_exceeded(&input);
+}
+
+#[test]
+fn accepts_header_line_at_length_limit() {
+    let mut input = b"MESSAGE\nx:".to_vec();
+    input.extend(vec![b'a'; MAX_LINE_LENGTH - 2]);
+    input.extend_from_slice(b"\n\n\0");
+
+    let mut buffer = BytesMut::from(input.as_slice());
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.headers.len(), 1);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn enforces_header_count_limit() {
+    for count in [MAX_HEADERS, MAX_HEADERS + 1] {
+        let mut input = b"MESSAGE\n".to_vec();
+
+        for _ in 0..count {
+            input.extend_from_slice(b"x:value\n");
+        }
+
+        input.extend_from_slice(b"\n\0");
+
+        let mut buffer = BytesMut::from(input.as_slice());
+
+        if count == MAX_HEADERS {
+            let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+            assert_eq!(frame.headers.len(), MAX_HEADERS);
+            assert!(buffer.is_empty());
+        } else {
+            let error = parse_frame(&mut buffer).unwrap_err();
+
+            assert!(
+                matches!(error.kind, FrameErrorKind::LimitExceeded),
+                "Unexpected error: {error:?}"
+            );
+            assert_eq!(buffer.as_ref(), input);
+        }
+    }
+}
+
+#[test]
+fn rejects_oversized_header_section() {
+    let mut input = b"MESSAGE\n".to_vec();
+
+    // Each header line is 400 bytes, including LF.
+    // 90 headers = 36,000 bytes.
+    // Neither the individual line limit nor header
+    // count limit is exceeded.
+    for _ in 0..90 {
+        input.extend_from_slice(b"x:");
+        input.extend(vec![b'a'; 397]);
+        input.push(b'\n');
+    }
+
+    // No blank header/body separator yet.
+    // The accumulated header section is already too large.
+    assert_limit_exceeded(&input);
+}
+
+#[test]
+fn rejects_oversized_declared_content_length() {
+    let input = format!("MESSAGE\ncontent-length:{}\n\n", MAX_BODY_SIZE + 1);
+
+    // No body has arrived, but the declared size is
+    // already beyond our allowed maximum.
+    assert_limit_exceeded(input.as_bytes());
+}
+
+#[test]
+fn rejects_oversized_undelimited_body() {
+    let mut input = b"MESSAGE\n\n".to_vec();
+    input.extend(vec![b'a'; MAX_BODY_SIZE + 1]);
+
+    // No NULL terminator. The parser must not
+    // wait indefinitely for one.
+    assert_limit_exceeded(&input);
+}
+
+#[test]
+fn accepts_body_at_size_limit() {
+    let mut input = b"MESSAGE\n\n".to_vec();
+    input.extend(vec![b'a'; MAX_BODY_SIZE]);
+    input.push(b'\0');
+
+    let mut buffer = BytesMut::from(input.as_slice());
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.body.len(), MAX_BODY_SIZE);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn accepts_multiple_frames_exceeding_combined_body_limit() {
+    let body_size = MAX_BODY_SIZE / 2 + 1;
+
+    let mut input = Vec::new();
+
+    for _ in 0..2 {
+        input.extend_from_slice(b"MESSAGE\n\n");
+        input.extend(vec![b'a'; body_size]);
+        input.push(b'\0');
+    }
+
+    assert!(input.len() > MAX_BODY_SIZE);
+
+    let mut buffer = BytesMut::from(input.as_slice());
+
+    let first = parse_frame(&mut buffer).unwrap().unwrap();
+    let second = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(first.body.len(), body_size);
+    assert_eq!(second.body.len(), body_size);
+    assert!(buffer.is_empty());
 }

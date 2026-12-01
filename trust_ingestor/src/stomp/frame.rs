@@ -18,6 +18,11 @@ pub struct Frame {
     body: Bytes,
 }
 
+const MAX_LINE_LENGTH: usize = 8 * 1024;
+const MAX_HEADERS: usize = 100;
+const MAX_HEADER_SECTION_SIZE: usize = 32 * 1024;
+const MAX_BODY_SIZE: usize = 1024 * 1024;
+
 /// An error encountered while decoding a STOMP frame.
 ///
 /// Represents malformed input, such as invalid UTF-8, an unrecognised
@@ -41,6 +46,7 @@ enum FrameErrorKind {
     MalformedHeartbeat,
     MalformedString,
     MalformedHeader,
+    LimitExceeded,
 }
 
 impl From<FromUtf8Error> for FrameError {
