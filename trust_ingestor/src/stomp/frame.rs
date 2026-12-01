@@ -200,11 +200,11 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
             Some(line) => line,
             None => return Ok(None),
         };
-        header_section_size += before - cursor.len();
 
         if line.is_empty() {
             break;
         }
+        header_section_size += before - cursor.len();
 
         headers.push(parse_header(line, decode_escapes)?);
         if headers.len() > MAX_HEADERS {
@@ -385,8 +385,8 @@ Functions for parsing pieces of a full frame, or checking frame characteristics
 /// When `decode_escapes` is false, backslashes are preserved literally.
 /// This is required for `CONNECT` and `CONNECTED` frames.
 ///
-/// Returns an error if the input is not valid UTF-8, or if the output
-/// contains a standalone CR (`\r`).
+/// Returns an error if the input is not valid UTF-8, or
+/// contains a standalone literal CR (`\r`).
 fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
     let raw_string = String::from_utf8(buf.to_vec())?;
 
@@ -394,7 +394,7 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
         return Err(FrameError {
             kind: FrameErrorKind::MalformedString,
             message: format!(
-                "Received key {}, but header strings are not allowed to contain \\r",
+                "Received string {}, but header strings are not allowed to contain \\r",
                 raw_string
             ),
         });
