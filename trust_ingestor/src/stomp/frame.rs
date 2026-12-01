@@ -744,4 +744,67 @@ mod tests {
         assert_eq!(second.body, Bytes::from_static(b"second"));
         assert!(buffer.is_empty());
     }
+
+    #[test]
+    fn discards_standalone_heartbeat_eols() {
+        let mut buffer = BytesMut::from(&b"\n\r\n\n"[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn discards_heartbeats_before_frame() {
+        let mut buffer = BytesMut::from(&b"\n\r\nMESSAGE\n\nhello\0"[..]);
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.command, Command::Message);
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn parses_frames_separated_by_multiple_eols() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\n\nfirst\0\n\r\n\nMESSAGE\n\nsecond\0"[..]);
+
+        let first = parse_frame(&mut buffer).unwrap().unwrap();
+        assert_eq!(first.body, Bytes::from_static(b"first"));
+
+        let second = parse_frame(&mut buffer).unwrap().unwrap();
+        assert_eq!(second.body, Bytes::from_static(b"second"));
+
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn preserves_incomplete_crlf_heartbeat() {
+        let mut buffer = BytesMut::from(&b"\n\r"[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), b"\r");
+
+        buffer.extend_from_slice(b"\nMESSAGE\n\nhello\0");
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn preserves_incomplete_frame_after_leading_eols() {
+        let mut buffer = BytesMut::from(&b"\n\r\nMESSAGE\nmessage-id:abc\n\nhel"[..]);
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+
+        assert_eq!(buffer.as_ref(), b"MESSAGE\nmessage-id:abc\n\nhel");
+
+        buffer.extend_from_slice(b"lo\0");
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        assert!(buffer.is_empty());
+    }
 }
