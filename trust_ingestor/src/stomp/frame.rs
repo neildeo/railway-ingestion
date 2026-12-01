@@ -90,6 +90,9 @@ enum Command {
     Message,
     Connect,
     Connected,
+    Subscribe,
+    Ack,
+    Disconnect,
 }
 
 impl TryFrom<String> for Command {
@@ -255,6 +258,10 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         headers,
         body,
     }))
+}
+
+pub fn encode_frame(frame: &Frame) -> Result<Bytes> {
+    todo!()
 }
 
 /* ============================================================================
@@ -566,3 +573,6 @@ fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Opti
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod encode_tests;
