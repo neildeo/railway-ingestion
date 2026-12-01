@@ -660,4 +660,88 @@ mod tests {
 
         assert!(parse_frame(&mut buffer).is_err());
     }
+
+    #[test]
+    fn parses_frame_split_at_every_byte_boundary() {
+        let input =
+        b"MESSAGE\r\nmessage-id:abc\r\ncontent-length:5\r\nx-note:hello\\cworld\r\n\r\nab\0cd\0";
+
+        let expected = Frame {
+            command: Command::Message,
+            headers: vec![
+                Header::MessageId("abc".to_string()),
+                Header::ContentLength(5),
+                Header::Custom("x-note".to_string(), "hello:world".to_string()),
+            ],
+            body: Bytes::from_static(b"ab\0cd"),
+        };
+
+        for split in 1..input.len() {
+            let mut buffer = BytesMut::from(&input[..split]);
+
+            assert!(
+                parse_frame(&mut buffer).unwrap().is_none(),
+                "Frame completed prematurely at split {split}"
+            );
+            assert_eq!(
+                buffer.as_ref(),
+                &input[..split],
+                "Buffer changed at split {split}"
+            );
+
+            buffer.extend_from_slice(&input[split..]);
+
+            let actual = parse_frame(&mut buffer).unwrap().unwrap();
+
+            assert_eq!(actual, expected, "Incorrect frame at split {split}");
+            assert!(buffer.is_empty(), "Unconsumed bytes at split {split}");
+        }
+    }
+
+    #[test]
+    fn parses_frame_received_one_byte_at_a_time() {
+        let input = b"MESSAGE\nmessage-id:abc\n\nhello\0";
+        let mut buffer = BytesMut::new();
+
+        for (i, byte) in input.iter().enumerate() {
+            buffer.extend_from_slice(&[*byte]);
+
+            if i < input.len() - 1 {
+                assert!(
+                    parse_frame(&mut buffer).unwrap().is_none(),
+                    "Frame completed prematurely after byte {i}"
+                );
+                assert_eq!(buffer.as_ref(), &input[..=i]);
+            }
+        }
+
+        let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(frame.command, Command::Message);
+        assert_eq!(frame.headers, vec![Header::MessageId("abc".to_string())]);
+        assert_eq!(frame.body, Bytes::from_static(b"hello"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn preserves_incomplete_frame_after_consuming_complete_frame() {
+        let mut buffer = BytesMut::from(&b"MESSAGE\n\nfirst\0MESSAGE\nmessage-id:abc\n\nsec"[..]);
+
+        let first = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(first.body, Bytes::from_static(b"first"));
+        assert_eq!(buffer.as_ref(), b"MESSAGE\nmessage-id:abc\n\nsec");
+
+        assert!(parse_frame(&mut buffer).unwrap().is_none());
+        assert_eq!(buffer.as_ref(), b"MESSAGE\nmessage-id:abc\n\nsec");
+
+        buffer.extend_from_slice(b"ond\0");
+
+        let second = parse_frame(&mut buffer).unwrap().unwrap();
+
+        assert_eq!(second.command, Command::Message);
+        assert_eq!(second.headers, vec![Header::MessageId("abc".to_string())]);
+        assert_eq!(second.body, Bytes::from_static(b"second"));
+        assert!(buffer.is_empty());
+    }
 }
