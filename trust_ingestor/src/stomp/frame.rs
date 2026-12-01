@@ -40,6 +40,7 @@ enum FrameErrorKind {
     UnexpectedEmptyBuffer,
     MalformedHeartbeat,
     MalformedString,
+    MalformedHeader,
 }
 
 impl From<FromUtf8Error> for FrameError {
@@ -287,9 +288,20 @@ Functions for parsing pieces of a full frame, or checking frame characteristics
 /// When `decode_escapes` is false, backslashes are preserved literally.
 /// This is required for `CONNECT` and `CONNECTED` frames.
 ///
-/// Returns an error if the input is not valid UTF-8.
+/// Returns an error if the input is not valid UTF-8, or if the output
+/// contains a standalone CR (`\r`).
 fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
     let raw_string = String::from_utf8(buf.to_vec())?;
+
+    if raw_string.contains('\r') {
+        return Err(FrameError {
+            kind: FrameErrorKind::MalformedString,
+            message: format!(
+                "Received key {}, but header strings are not allowed to contain \\r",
+                raw_string
+            ),
+        });
+    }
 
     if decode_escapes {
         let mut escaped = String::new();
@@ -389,6 +401,10 @@ fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
             })?;
             Ok(Header::HeartBeat(x.parse::<u64>()?, y.parse::<u64>()?))
         }
+        "" => Err(FrameError {
+            kind: FrameErrorKind::MalformedHeader,
+            message: "Header must not have empty key".to_string(),
+        }),
         _ => Ok(Header::Custom(
             key,
             decode_header_string(value_bytes, decode_escapes)?,
