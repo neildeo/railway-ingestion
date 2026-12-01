@@ -736,3 +736,88 @@ fn accepts_multiple_frames_exceeding_combined_body_limit() {
     assert_eq!(second.body.len(), body_size);
     assert!(buffer.is_empty());
 }
+
+#[test]
+fn accepts_header_line_at_length_limit_with_crlf() {
+    let mut input = b"MESSAGE\r\nx:".to_vec();
+    input.extend(vec![b'a'; MAX_LINE_LENGTH - 2]);
+    input.extend_from_slice(b"\r\n\r\n\0");
+
+    let mut buffer = BytesMut::from(input.as_slice());
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.headers.len(), 1);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn preserves_incomplete_crlf_at_line_length_limit() {
+    let mut input = b"MESSAGE\nx:".to_vec();
+    input.extend(vec![b'a'; MAX_LINE_LENGTH - 2]);
+    input.push(b'\r');
+
+    let mut buffer = BytesMut::from(input.as_slice());
+
+    assert!(parse_frame(&mut buffer).unwrap().is_none());
+    assert_eq!(buffer.as_ref(), input);
+
+    buffer.extend_from_slice(b"\n\n\0");
+
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.headers.len(), 1);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn rejects_oversized_incomplete_header_line() {
+    let mut input = b"MESSAGE\nx:".to_vec();
+    input.extend(vec![b'a'; MAX_LINE_LENGTH - 1]);
+
+    // Header contents exceed the limit; no LF has arrived.
+    assert_limit_exceeded(&input);
+}
+
+#[test]
+fn enforces_header_section_size_boundary() {
+    // Four header lines, each 8192 bytes including LF.
+    // Each line's contents are below MAX_LINE_LENGTH.
+    let mut header_line = b"x:".to_vec();
+    header_line.extend(vec![b'a'; MAX_LINE_LENGTH - 3]);
+    header_line.push(b'\n');
+
+    assert_eq!(header_line.len(), MAX_LINE_LENGTH);
+    assert_eq!(4 * header_line.len(), MAX_HEADER_SECTION_SIZE);
+
+    let mut input = b"MESSAGE\n".to_vec();
+
+    for _ in 0..4 {
+        input.extend_from_slice(&header_line);
+    }
+
+    input.extend_from_slice(b"\n\0");
+
+    let mut buffer = BytesMut::from(input.as_slice());
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.headers.len(), 4);
+    assert!(buffer.is_empty());
+
+    // Increase the contents of one header by one byte.
+    // No individual line exceeds MAX_LINE_LENGTH.
+    let mut oversized = b"MESSAGE\n".to_vec();
+
+    for i in 0..4 {
+        if i == 0 {
+            oversized.extend_from_slice(b"x:");
+            oversized.extend(vec![b'a'; MAX_LINE_LENGTH - 2]);
+            oversized.push(b'\n');
+        } else {
+            oversized.extend_from_slice(&header_line);
+        }
+    }
+
+    oversized.extend_from_slice(b"\n\0");
+
+    assert_limit_exceeded(&oversized);
+}

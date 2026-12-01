@@ -18,6 +18,13 @@ pub struct Frame {
     body: Bytes,
 }
 
+// Resource limits for a single decoded frame.
+//
+// Line length excludes LF/CRLF. Header count includes duplicates.
+// The header-section limit applies to the aggregate encoded header lines.
+// The body limit applies to payload bytes, excluding the null terminator.
+//
+// These are implementation safeguards, not STOMP protocol limits.
 const MAX_LINE_LENGTH: usize = 8 * 1024;
 const MAX_HEADERS: usize = 100;
 const MAX_HEADER_SECTION_SIZE: usize = 32 * 1024;
@@ -28,8 +35,12 @@ const MAX_BODY_SIZE: usize = 1024 * 1024;
 /// Represents malformed input, such as invalid UTF-8, an unrecognised
 /// command, an invalid header value, or an unexpected delimiter.
 ///
+/// Also represents resource-limit violations, including excessive
+/// line length, header count, header-section size, or body size.
+///
 /// Incomplete input is not an error: [`parse_frame`] returns `Ok(None)`
-/// when additional bytes are needed.
+/// when additional bytes are needed, provided no configured limit
+/// has already been exceeded.
 #[derive(Debug)]
 pub struct FrameError {
     kind: FrameErrorKind,
@@ -118,6 +129,9 @@ enum Header {
 /// Leading EOLs are consumed immediately; bytes belonging to a frame
 /// are consumed only after that frame has been successfully decoded.
 ///
+/// On success, the body is extracted from the receive buffer using
+/// `BytesMut::split_to` and `freeze`, without copying its contents.
+///
 /// # Returns
 ///
 /// - `Ok(Some(frame))` if a complete frame was decoded. Leading EOLs
@@ -126,6 +140,18 @@ enum Header {
 ///   may be consumed, but incomplete EOLs and frame bytes are preserved.
 /// - `Err(error)` if malformed input is encountered. Leading EOLs may
 ///   have been consumed, but the malformed frame remains in the buffer.
+///
+/// # Limits
+///
+/// Rejects frames that exceed the configured line, header count,
+/// header-section, or body-size limits.
+///
+/// Limits are enforced during parsing, including on incomplete input
+/// when enough bytes have arrived to establish a violation.
+///
+/// Resource-limit violations return `FrameErrorKind::LimitExceeded`.
+/// The offending frame remains in the receive buffer, except that
+/// any complete leading EOLs may already have been consumed.
 ///
 /// # Framing
 ///
@@ -146,7 +172,7 @@ enum Header {
 pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     // Discard complete leading EOLs.
     let mut cursor: &[u8] = buf.as_ref();
-    clear_eols(&mut cursor);
+    clear_eols(&mut cursor)?;
 
     let consumed = buf.len() - cursor.len();
     buf.advance(consumed);
@@ -169,13 +195,12 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     let mut header_section_size = 0usize;
 
     loop {
+        let before = cursor.len();
         let line = match take_line(&mut cursor)? {
-            Some(line) => {
-                header_section_size += line.len();
-                line
-            }
+            Some(line) => line,
             None => return Ok(None),
         };
+        header_section_size += before - cursor.len();
 
         if line.is_empty() {
             break;
@@ -205,19 +230,31 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         _ => None,
     });
 
-    let body = try_parse_body(&mut cursor, content_length)?;
+    let body_length = match try_parse_body(&mut cursor, content_length)? {
+        Some(n) => n,
+        None => return Ok(None),
+    };
 
-    match body {
-        Some(body) => {
-            buf.advance(buf.len() - cursor.remaining());
-            Ok(Some(Frame {
-                command,
-                headers,
-                body,
-            }))
-        }
-        None => Ok(None),
-    }
+    // Total bytes in this validated frame, including terminator.
+    let frame_length = buf.len() - cursor.remaining();
+
+    // The body occupies the final body_length bytes before NULL.
+    let prefix_length = frame_length - body_length - 1;
+
+    // Commit the successfully parsed frame.
+    buf.advance(prefix_length);
+
+    // Transfer ownership of the body bytes without copying.
+    let body = buf.split_to(body_length).freeze();
+
+    // Consume the terminating NULL.
+    buf.advance(1);
+
+    Ok(Some(Frame {
+        command,
+        headers,
+        body,
+    }))
 }
 
 /* ============================================================================
@@ -283,6 +320,9 @@ fn take_line<'a>(cursor: &mut &'a [u8]) -> Result<Option<&'a [u8]>> {
 /// of an incomplete CRLF sequence.
 ///
 /// Does not modify the underlying byte storage.
+///
+/// Returns an error if the next line exceeds `MAX_LINE_LENGTH`.
+/// Already-consumed EOLs remain consumed from the supplied cursor.
 fn clear_eols(cursor: &mut &[u8]) -> Result<()> {
     loop {
         let mut lookahead = *cursor;
@@ -478,50 +518,48 @@ fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
     }
 }
 
-/// Attempts to extract a complete STOMP frame body.
+/// Attempts to determine the length of a complete STOMP frame body.
 ///
-/// If `content_length` is provided, reads exactly that many body bytes
-/// and requires a null byte immediately afterward. Embedded null bytes
-/// are permitted within a length-delimited body.
+/// If `content_length` is provided, validates that exactly that many
+/// body bytes are followed immediately by a null terminator.
+/// Embedded null bytes are permitted within a length-delimited body.
 ///
 /// Otherwise, the first null byte marks the end of the body.
 ///
-/// Returns `Ok(None)` if the body or its terminator is incomplete.
-/// Returns an error if the required terminator is incorrect.
+/// Enforces the configured body-size limit.
 ///
-/// On success, advances the cursor past the body and null terminator,
-/// returning the body without the terminator.
-fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<Bytes>> {
+/// Returns `Ok(Some(length))` for a complete, valid body, advancing
+/// the speculative cursor past the body and terminating null.
+///
+/// Returns `Ok(None)` if more bytes are needed, or an error for
+/// invalid termination or an exceeded size limit.
+///
+/// Does not copy or take ownership of the body bytes.
+fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<usize>> {
     if let Some(n) = content_length {
-        if buf.len() < n {
+        // Need both the body and its terminating NULL.
+        if buf.len() <= n {
             return Ok(None);
-        } else {
-            let body = buf.copy_to_bytes(n);
-            // If the frame is complete, the next byte must be the terminating
-            // null; anything else is an error. However, if buf is now empty,
-            // the frame may simply be incomplete .
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            check_and_skip_byte(buf, b'\0')?;
-            return Ok(Some(body));
         }
-    };
+
+        buf.advance(n);
+        check_and_skip_byte(buf, b'\0')?;
+
+        return Ok(Some(n));
+    }
 
     let body_at_size_limit = buf.len() > MAX_BODY_SIZE;
+
     if let Some(n) = buf.iter().take(MAX_BODY_SIZE + 1).position(|&b| b == b'\0') {
-        let body = buf.copy_to_bytes(n);
-        buf.advance(1); // Consume the terminating null
-        Ok(Some(body))
+        buf.advance(n + 1);
+        Ok(Some(n))
+    } else if body_at_size_limit {
+        Err(FrameError {
+            kind: FrameErrorKind::LimitExceeded,
+            message: format!("Size of frame body exceeds size limit of {}", MAX_BODY_SIZE),
+        })
     } else {
-        if body_at_size_limit {
-            Err(FrameError {
-                kind: FrameErrorKind::LimitExceeded,
-                message: format!("Size of frame body exceeds size limit of {}", MAX_BODY_SIZE),
-            })
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 }
 // ============================================================================
