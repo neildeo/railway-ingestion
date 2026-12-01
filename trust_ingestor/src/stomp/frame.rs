@@ -133,6 +133,13 @@ enum Header {
 /// This function does not validate command-specific required headers
 /// or manage the STOMP connection state.
 pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
+    // Discard complete leading EOLs.
+    let mut cursor: &[u8] = buf.as_ref();
+    clear_eols(&mut cursor);
+
+    let consumed = buf.len() - cursor.len();
+    buf.advance(consumed);
+
     // Make a separate cursor to do speculative parsing.
     // If frame is complete, we advance buf at the end.
     let mut cursor = &buf[..];
@@ -205,6 +212,21 @@ fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
     cursor.advance(pos + 1);
 
     Some(line)
+}
+
+/// Clears leading EOLs from a cursor
+///
+/// EOLs are detected and consumed. An incomplete CRLF (i.e. a standalone CR)
+/// is left in the cursor.
+fn clear_eols(cursor: &mut &[u8]) {
+    loop {
+        let mut lookahead = *cursor;
+
+        match take_line(&mut lookahead) {
+            Some([]) => *cursor = lookahead,
+            _ => break,
+        }
+    }
 }
 
 /// Expects and consumes a specified byte at the cursor's current position.
