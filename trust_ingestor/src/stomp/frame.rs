@@ -1,6 +1,6 @@
 use std::{num::ParseIntError, string::FromUtf8Error};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// A decoded STOMP protocol frame.
 ///
@@ -54,10 +54,12 @@ enum FrameErrorKind {
     InvalidCommand,
     MissingExpectedByte,
     UnexpectedEmptyBuffer,
+    MalformedBody,
     MalformedHeartbeat,
     MalformedString,
     MalformedHeader,
     LimitExceeded,
+    InvalidContentLength,
 }
 
 impl From<FromUtf8Error> for FrameError {
@@ -95,6 +97,20 @@ enum Command {
     Disconnect,
 }
 
+impl Command {
+    fn write_command(&self, buf: &mut BytesMut) {
+        buf.extend_from_slice(self.into());
+        buf.put_u8(b'\n');
+    }
+
+    fn requires_escapes(&self) -> bool {
+        match self {
+            Command::Connect | Command::Connected => false,
+            _ => true,
+        }
+    }
+}
+
 impl TryFrom<String> for Command {
     type Error = FrameError;
 
@@ -103,10 +119,26 @@ impl TryFrom<String> for Command {
             "MESSAGE" => Ok(Command::Message),
             "CONNECT" => Ok(Command::Connect),
             "CONNECTED" => Ok(Command::Connected),
+            "SUBSCRIBE" => Ok(Command::Subscribe),
+            "ACK" => Ok(Command::Ack),
+            "DISCONNECT" => Ok(Command::Disconnect),
             s => Err(FrameError {
                 kind: FrameErrorKind::InvalidCommand,
                 message: format!("Unrecognised STOMP command: {}", s),
             }),
+        }
+    }
+}
+
+impl From<&Command> for &[u8] {
+    fn from(value: &Command) -> Self {
+        match value {
+            Command::Message => "MESSAGE".as_bytes(),
+            Command::Connect => "CONNECT".as_bytes(),
+            Command::Connected => "CONNECTED".as_bytes(),
+            Command::Subscribe => "SUBSCRIBE".as_bytes(),
+            Command::Ack => "ACK".as_bytes(),
+            Command::Disconnect => "DISCONNECT".as_bytes(),
         }
     }
 }
@@ -118,6 +150,40 @@ enum Header {
     ContentLength(usize),
     HeartBeat(u64, u64),
     Custom(String, String),
+}
+
+impl Header {
+    fn write_header(&self, buf: &mut BytesMut, encode_escapes: bool) -> Result<()> {
+        match self {
+            Header::MessageId(s) => {
+                buf.extend_from_slice("message-id:".as_bytes());
+                encode_header_string(s, buf, encode_escapes);
+                buf.put_u8(b'\n');
+                Ok(())
+            }
+            Header::ContentLength(n) => {
+                buf.extend_from_slice("content-length:".as_bytes());
+                buf.extend_from_slice(n.to_string().as_bytes());
+                buf.put_u8(b'\n');
+                Ok(())
+            }
+            Header::HeartBeat(x, y) => {
+                buf.extend_from_slice("heart-beat:".as_bytes());
+                buf.extend_from_slice(x.to_string().as_bytes());
+                buf.put_u8(b',');
+                buf.extend_from_slice(y.to_string().as_bytes());
+                buf.put_u8(b'\n');
+                Ok(())
+            }
+            Header::Custom(k, v) => {
+                encode_header_string(k, buf, encode_escapes);
+                buf.put_u8(b':');
+                encode_header_string(v, buf, encode_escapes);
+                buf.put_u8(b'\n');
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Attempts to decode one STOMP frame from a receive buffer.
@@ -260,8 +326,50 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     }))
 }
 
+/// Serialise frame to a Bytes buffer
 pub fn encode_frame(frame: &Frame) -> Result<Bytes> {
-    todo!()
+    let mut buf = BytesMut::new();
+    let encode_escapes = frame.command.requires_escapes();
+
+    frame.command.write_command(&mut buf);
+    for header in &frame.headers {
+        header.write_header(&mut buf, encode_escapes)?;
+    }
+    buf.put_u8(b'\n');
+
+    let maybe_content_length = frame.headers.iter().find_map(|h| match h {
+        Header::ContentLength(n) => Some(n),
+        _ => None,
+    });
+
+    // Body validity checks:
+    // - If specified, content length must match body length
+    // - Otherwise, body must not contain a null byte
+    if let Some(n) = maybe_content_length
+        && *n != frame.body.len()
+    {
+        return Err(FrameError {
+            kind: FrameErrorKind::InvalidContentLength,
+            message: format!(
+                "Content length header specifies {}, but body has length {}",
+                n,
+                frame.body.len()
+            ),
+        });
+    }
+
+    if maybe_content_length.is_none() && frame.body.contains(&b'\0') {
+        return Err(FrameError {
+            kind: FrameErrorKind::MalformedBody,
+            message: "Body contains null byte but content-length not specified".to_string(),
+        });
+    }
+
+    buf.extend(&frame.body);
+
+    buf.put_u8(b'\0');
+
+    Ok(buf.freeze())
 }
 
 /* ============================================================================
@@ -441,6 +549,30 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
         Ok(escaped)
     } else {
         Ok(raw_string)
+    }
+}
+
+fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) {
+    if encode_escapes {
+        for b in s.as_bytes() {
+            match *b {
+                b'\r' => {
+                    buf.extend_from_slice(b"\\r");
+                }
+                b'\n' => {
+                    buf.extend_from_slice(b"\\n");
+                }
+                b':' => {
+                    buf.extend_from_slice(b"\\c");
+                }
+                b'\\' => {
+                    buf.extend_from_slice(b"\\\\");
+                }
+                _ => buf.put_u8(*b),
+            }
+        }
+    } else {
+        buf.extend_from_slice(s.as_bytes());
     }
 }
 
