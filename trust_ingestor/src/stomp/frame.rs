@@ -166,10 +166,14 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     let decode_escapes = !matches!(command, Command::Connect | Command::Connected);
 
     let mut headers = Vec::new();
+    let mut header_section_size = 0usize;
 
     loop {
-        let line = match take_line(&mut cursor) {
-            Some(line) => line,
+        let line = match take_line(&mut cursor)? {
+            Some(line) => {
+                header_section_size += line.len();
+                line
+            }
             None => return Ok(None),
         };
 
@@ -178,6 +182,21 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         }
 
         headers.push(parse_header(line, decode_escapes)?);
+        if headers.len() > MAX_HEADERS {
+            return Err(FrameError {
+                kind: FrameErrorKind::LimitExceeded,
+                message: format!("Headers in excess of limit of {} provided", MAX_HEADERS),
+            });
+        }
+        if header_section_size > MAX_HEADER_SECTION_SIZE {
+            return Err(FrameError {
+                kind: FrameErrorKind::LimitExceeded,
+                message: format!(
+                    "Header section has reached sized {}, exceeding limit of {}",
+                    header_section_size, MAX_HEADER_SECTION_SIZE
+                ),
+            });
+        }
     }
 
     // Check for content-length header
@@ -213,16 +232,46 @@ Functions for manipulating buffers as part of parsing
 /// cursor past it. Returns `None` without advancing if no complete
 /// line is available.
 ///
+/// Returns an error if the line size (with EOL removed) exceeds, or is
+/// guaranteed to exceed, `MAX_LINE_LENGTH`.
+///
 /// An empty slice represents a complete blank line, not incomplete input.
-fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let pos = cursor.iter().position(|&b| b == b'\n')?;
+fn take_line<'a>(cursor: &mut &'a [u8]) -> Result<Option<&'a [u8]>> {
+    let pos = cursor
+        .iter()
+        .take(MAX_LINE_LENGTH + 2) // Need to account for potential CRLF
+        .position(|&b| b == b'\n');
 
-    let line = &cursor[..pos];
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    match pos {
+        Some(pos) => {
+            let line = &cursor[..pos];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
 
-    cursor.advance(pos + 1);
+            if line.len() > MAX_LINE_LENGTH {
+                return Err(FrameError {
+                    kind: FrameErrorKind::LimitExceeded,
+                    message: format!("Frame line length exceeds limit of {}", MAX_LINE_LENGTH),
+                });
+            }
 
-    Some(line)
+            cursor.advance(pos + 1);
+            Ok(Some(line))
+        }
+
+        None => {
+            let exceeds_limit = cursor.len() > MAX_LINE_LENGTH
+                && !(cursor.len() == MAX_LINE_LENGTH + 1 && cursor.last() == Some(&b'\r'));
+
+            if exceeds_limit {
+                Err(FrameError {
+                    kind: FrameErrorKind::LimitExceeded,
+                    message: format!("Frame line length exceeds limit of {}", MAX_LINE_LENGTH),
+                })
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Consumes complete leading LF or CRLF sequences from a cursor.
@@ -234,15 +283,17 @@ fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
 /// of an incomplete CRLF sequence.
 ///
 /// Does not modify the underlying byte storage.
-fn clear_eols(cursor: &mut &[u8]) {
+fn clear_eols(cursor: &mut &[u8]) -> Result<()> {
     loop {
         let mut lookahead = *cursor;
 
-        match take_line(&mut lookahead) {
+        match take_line(&mut lookahead)? {
             Some([]) => *cursor = lookahead,
             _ => break,
         }
     }
+
+    Ok(())
 }
 
 /// Expects and consumes a specified byte at the cursor's current position.
@@ -353,7 +404,7 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
 ///
 /// Returns an error for invalid UTF-8 or an unrecognised command.
 fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
-    let command_bytes = match take_line(buf) {
+    let command_bytes = match take_line(buf)? {
         Some(x) => x,
         None => return Ok(None),
     };
@@ -397,6 +448,15 @@ fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
         "content-length" => {
             let value_str = decode_header_string(value_bytes, decode_escapes)?;
             let value = value_str.parse::<usize>()?;
+            if value > MAX_BODY_SIZE {
+                return Err(FrameError {
+                    kind: FrameErrorKind::LimitExceeded,
+                    message: format!(
+                        "Declared content-length of {} exceeds size limit of {}",
+                        value, MAX_BODY_SIZE
+                    ),
+                });
+            }
             Ok(Header::ContentLength(value))
         }
         "heart-beat" => {
@@ -448,12 +508,20 @@ fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Opti
         }
     };
 
-    if let Some(n) = buf.iter().position(|&b| b == b'\0') {
+    let body_at_size_limit = buf.len() > MAX_BODY_SIZE;
+    if let Some(n) = buf.iter().take(MAX_BODY_SIZE + 1).position(|&b| b == b'\0') {
         let body = buf.copy_to_bytes(n);
         buf.advance(1); // Consume the terminating null
         Ok(Some(body))
     } else {
-        Ok(None)
+        if body_at_size_limit {
+            Err(FrameError {
+                kind: FrameErrorKind::LimitExceeded,
+                message: format!("Size of frame body exceeds size limit of {}", MAX_BODY_SIZE),
+            })
+        } else {
+            Ok(None)
+        }
     }
 }
 // ============================================================================
