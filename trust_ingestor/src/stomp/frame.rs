@@ -101,20 +101,24 @@ enum Header {
 
 /// Attempts to decode one STOMP frame from a receive buffer.
 ///
+/// Discards complete leading EOLs (LF or CRLF), which may represent
+/// heartbeat traffic or padding between frames.
+///
 /// Parses the first complete frame available in `buf`, leaving any
 /// subsequent bytes in the buffer for later calls.
 ///
 /// The parser operates speculatively on a borrowed view of the input.
-/// The original buffer is advanced only after a complete frame has
-/// been successfully decoded.
+/// Leading EOLs are consumed immediately; bytes belonging to a frame
+/// are consumed only after that frame has been successfully decoded.
 ///
 /// # Returns
 ///
-/// - `Ok(Some(frame))` if a complete frame was decoded. Exactly that
-///   frame's bytes, including its null terminator, are consumed.
-/// - `Ok(None)` if more bytes are needed. The buffer is unchanged.
-/// - `Err(error)` if malformed input is encountered. The buffer is
-///   also left unchanged.
+/// - `Ok(Some(frame))` if a complete frame was decoded. Leading EOLs
+///   and exactly one frame, including its null terminator, are consumed.
+/// - `Ok(None)` if no complete frame is available. Complete leading EOLs
+///   may be consumed, but incomplete EOLs and frame bytes are preserved.
+/// - `Err(error)` if malformed input is encountered. Leading EOLs may
+///   have been consumed, but the malformed frame remains in the buffer.
 ///
 /// # Framing
 ///
@@ -214,10 +218,15 @@ fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(line)
 }
 
-/// Clears leading EOLs from a cursor
+/// Consumes complete leading LF or CRLF sequences from a cursor.
 ///
-/// EOLs are detected and consumed. An incomplete CRLF (i.e. a standalone CR)
-/// is left in the cursor.
+/// Advances the cursor past each complete EOL, leaving all subsequent
+/// bytes untouched.
+///
+/// A trailing standalone CR is preserved because it may be the start
+/// of an incomplete CRLF sequence.
+///
+/// Does not modify the underlying byte storage.
 fn clear_eols(cursor: &mut &[u8]) {
     loop {
         let mut lookahead = *cursor;
