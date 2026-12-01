@@ -2,6 +2,15 @@ use std::{num::ParseIntError, string::FromUtf8Error};
 
 use bytes::{Buf, Bytes, BytesMut};
 
+/// A decoded STOMP protocol frame.
+///
+/// Contains the frame's command, ordered headers, and body.
+/// Headers retain their original order, including duplicate names.
+///
+/// The body contains the raw payload bytes, excluding the terminating
+/// null byte. It is not interpreted as text or JSON.
+///
+/// Frames are produced by [`parse_frame`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     command: Command,
@@ -9,6 +18,13 @@ pub struct Frame {
     body: Bytes,
 }
 
+/// An error encountered while decoding a STOMP frame.
+///
+/// Represents malformed input, such as invalid UTF-8, an unrecognised
+/// command, an invalid header value, or an unexpected delimiter.
+///
+/// Incomplete input is not an error: [`parse_frame`] returns `Ok(None)`
+/// when additional bytes are needed.
 #[derive(Debug)]
 pub struct FrameError {
     kind: FrameErrorKind,
@@ -50,6 +66,7 @@ impl From<ParseIntError> for FrameError {
 
 type Result<T> = std::result::Result<T, FrameError>;
 
+/// STOMP commands currently recognised by the frame decoder.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Message,
@@ -73,6 +90,7 @@ impl TryFrom<String> for Command {
     }
 }
 
+/// Decoded STOMP headers, including unrecognised extension headers.
 #[derive(Debug, PartialEq, Eq)]
 enum Header {
     MessageId(String),
@@ -81,244 +99,41 @@ enum Header {
     Custom(String, String),
 }
 
-/* ============================================================================
-PARSER UTILITIES
-
-Functions for manipulating buffers as part of parsing
-*/
-/// Take a line from the provided cursor
+/// Attempts to decode one STOMP frame from a receive buffer.
 ///
-/// A line is ended by LF or CRLF. Returns `None` and leaves `cursor` unchanged
-/// if a full line is not available. The line ending is consumed and not
-/// included in the returned slice.
-fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let pos = cursor.iter().position(|&b| b == b'\n')?;
-
-    let line = &cursor[..pos];
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-
-    cursor.advance(pos + 1);
-
-    Some(line)
-}
-
-/// Check next byte, then consume it
+/// Parses the first complete frame available in `buf`, leaving any
+/// subsequent bytes in the buffer for later calls.
 ///
-/// Check if the next (i.e. first) byte in the provided
-/// buffer matches `value`. If so, consume the byte.
+/// The parser operates speculatively on a borrowed view of the input.
+/// The original buffer is advanced only after a complete frame has
+/// been successfully decoded.
 ///
-/// This is used for section delimiters, colons in key-value
-/// pairs, and the like.
-fn check_and_skip_byte(buf: &mut &[u8], value: u8) -> Result<()> {
-    if buf.is_empty() {
-        return Err(FrameError {
-            kind: FrameErrorKind::UnexpectedEmptyBuffer,
-            message: String::from("Buffer should not be empty"),
-        });
-    }
-    let b = buf[0];
-    buf.advance(1);
-
-    if b != value {
-        return Err(FrameError {
-            kind: FrameErrorKind::MissingExpectedByte,
-            message: format!("Expected byte {} in buffer, but got {}", value, b),
-        });
-    }
-
-    Ok(())
-}
-
-/// Check whether buffer begins with a line ending
+/// # Returns
 ///
-/// Returns an error if buffer ends unexpectedly
-fn starts_with_line_ending(buf: &[u8]) -> Result<Option<bool>> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-
-    match buf[0] {
-        b'\n' => Ok(Some(true)),
-        b'\r' => {
-            if buf.len() == 1 {
-                return Ok(None);
-            }
-
-            let expected_newline = buf[1];
-            if expected_newline == b'\n' {
-                Ok(Some(true))
-            } else {
-                Ok(Some(false))
-            }
-        }
-        _ => Ok(Some(false)),
-    }
-}
-// ============================================================================
-
-/* ============================================================================
-PARSER COMPONENTS
-
-Functions for parsing pieces of a full frame, or checking frame characteristics
-*/
-
-/// Convert a byte buffer into a string
+/// - `Ok(Some(frame))` if a complete frame was decoded. Exactly that
+///   frame's bytes, including its null terminator, are consumed.
+/// - `Ok(None)` if more bytes are needed. The buffer is unchanged.
+/// - `Err(error)` if malformed input is encountered. The buffer is
+///   also left unchanged.
 ///
-/// Handles the allowed escape characters in STOMP headers:
-/// - \r (octet 92 and 114) translates to carriage return (octet 13)
-/// - \n (octet 92 and 110) translates to line feed (octet 10)
-/// - \c (octet 92 and 99) translates to : (octet 58)
-/// - \\ (octet 92 and 92) translates to \ (octet 92)
-fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
-    let raw_string = String::from_utf8(buf.to_vec())?;
-
-    if decode_escapes {
-        let mut escaped = String::new();
-        let mut chars = raw_string.chars();
-
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    let d = chars.next().ok_or(FrameError {
-                        kind: FrameErrorKind::MalformedString,
-                        message: format!("String {} contains invalid escape sequence", raw_string),
-                    })?;
-                    match d {
-                        'r' => escaped.push('\r'),
-                        'n' => escaped.push('\n'),
-                        'c' => escaped.push(':'),
-                        '\\' => escaped.push('\\'),
-                        _ => {
-                            return Err(FrameError {
-                                kind: FrameErrorKind::MalformedString,
-                                message: format!(
-                                    "String {} contains invalid escape sequence",
-                                    raw_string
-                                ),
-                            });
-                        }
-                    }
-                }
-                _ => escaped.push(c),
-            }
-        }
-
-        Ok(escaped)
-    } else {
-        Ok(raw_string)
-    }
-}
-
-/// Attempt to parse the frame command
+/// # Framing
 ///
-/// Returns `None` if the command section is incomplete.
-/// The line ending at the end of the section is consumed.
-fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
-    let command_bytes = match take_line(buf) {
-        Some(x) => x,
-        None => return Ok(None),
-    };
-
-    (String::from_utf8(command_bytes.to_vec())?)
-        .try_into()
-        .map(Some)
-}
-
-/// Parse a frame header
+/// A frame consists of:
 ///
-/// This handles header variant parsing as well as escapes.
-/// The line ending at the end of the header is consumed.
-/// Errors if a line ending is found within before the colon,
-/// which indicates a malformed header.
+/// 1. A command line, terminated by LF or CRLF.
+/// 2. Zero or more `name:value` header lines.
+/// 3. An empty line separating headers from the body.
+/// 4. A body, delimited by `content-length` when present, or otherwise
+///    by the first null byte.
+/// 5. A terminating null byte.
 ///
-/// This function is guaranteed to be handed a complete line (trimmed of
-/// EOL), i.e. `header_bytes` is never incomplete.
-fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
-    let colon = header_bytes
-        .iter()
-        .position(|&b| b == b':')
-        .ok_or(FrameError {
-            kind: FrameErrorKind::MissingExpectedByte,
-            message: "Header contains no colon separator".to_string(),
-        })?;
-
-    let key_bytes = &header_bytes[..colon];
-    let value_bytes = &header_bytes[colon + 1..];
-
-    let key = decode_header_string(key_bytes, decode_escapes)?;
-
-    match key.as_str() {
-        "message-id" => Ok(Header::MessageId(decode_header_string(
-            value_bytes,
-            decode_escapes,
-        )?)),
-        "content-length" => {
-            let value_str = decode_header_string(value_bytes, decode_escapes)?;
-            let value = value_str.parse::<usize>()?;
-            Ok(Header::ContentLength(value))
-        }
-        "heart-beat" => {
-            let value = decode_header_string(value_bytes, decode_escapes)?;
-            let (x, y) = value.split_once(',').ok_or(FrameError {
-                kind: FrameErrorKind::MalformedHeartbeat,
-                message: format!("Invalid heartbeat specification: {}", value),
-            })?;
-            Ok(Header::HeartBeat(x.parse::<u64>()?, y.parse::<u64>()?))
-        }
-        _ => Ok(Header::Custom(
-            key,
-            decode_header_string(value_bytes, decode_escapes)?,
-        )),
-    }
-}
-
-/// Parse frame body
+/// Header escape sequences are decoded except for `CONNECT` and
+/// `CONNECTED` frames, as per STOMP 1.2.
 ///
-/// If `content_length` is `Some`, returns a `Bytes` of the specified
-/// length. Otherwise, reads up to a terminating null byte.
-///
-/// If `buf` is shorter than the specified length, or there is no terminating
-/// null bytes, returns `Ok(None)`.
-fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<Bytes>> {
-    if let Some(n) = content_length {
-        if buf.len() < n {
-            return Ok(None);
-        } else {
-            let body = buf.copy_to_bytes(n);
-            // If the frame is complete, the next byte must be the terminating
-            // null; anything else is an error. However, if buf is now empty,
-            // the frame may simply be incomplete .
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            check_and_skip_byte(buf, b'\0')?;
-            return Ok(Some(body));
-        }
-    };
-
-    if let Some(n) = buf.iter().position(|&b| b == b'\0') {
-        let body = buf.copy_to_bytes(n);
-        buf.advance(1); // Consume the terminating null
-        Ok(Some(body))
-    } else {
-        Ok(None)
-    }
-}
-// ============================================================================
-
-/// Attempts to parse a STOMP frame from the provided buffer
-///
-/// Returns `Ok(None)` if there is only an incomplete frame.
-/// Otherwise, the first frame found is returned and trimmed from the buffer.
-///
-/// The protocol's basic structure is:
-/// 1. A command terminated by a line ending (LF or CRLF).
-/// 2. Zero or more key:value headers, terminated by line endings.
-/// 3. A blank line.
-/// 4. A body containing arbitrary bytes.
-/// 5. A null byte terminating the frame.
+/// This function does not validate command-specific required headers
+/// or manage the STOMP connection state.
 pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
-    // Make a cheap copy of buf to do speculative parsing.
+    // Make a separate cursor to do speculative parsing.
     // If frame is complete, we advance buf at the end.
     let mut cursor = &buf[..];
 
@@ -367,6 +182,228 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
         None => Ok(None),
     }
 }
+
+/* ============================================================================
+PARSER UTILITIES
+
+Functions for manipulating buffers as part of parsing
+*/
+
+/// Takes one LF- or CRLF-terminated line from the cursor.
+///
+/// Returns the line's contents without the terminator, advancing the
+/// cursor past it. Returns `None` without advancing if no complete
+/// line is available.
+///
+/// An empty slice represents a complete blank line, not incomplete input.
+fn take_line<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let pos = cursor.iter().position(|&b| b == b'\n')?;
+
+    let line = &cursor[..pos];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+
+    cursor.advance(pos + 1);
+
+    Some(line)
+}
+
+/// Expects and consumes a specified byte at the cursor's current position.
+///
+/// Returns an error if the cursor is empty or the next byte differs
+/// from `expected`. The cursor advances by one byte when nonempty,
+/// including when that byte is incorrect.
+///
+/// Intended for parsing components whose input is already known
+/// to be complete.
+fn check_and_skip_byte(buf: &mut &[u8], expected: u8) -> Result<()> {
+    if buf.is_empty() {
+        return Err(FrameError {
+            kind: FrameErrorKind::UnexpectedEmptyBuffer,
+            message: String::from("Buffer should not be empty"),
+        });
+    }
+    let b = buf[0];
+    buf.advance(1);
+
+    if b != expected {
+        return Err(FrameError {
+            kind: FrameErrorKind::MissingExpectedByte,
+            message: format!("Expected byte {} in buffer, but got {}", expected, b),
+        });
+    }
+
+    Ok(())
+}
+// ============================================================================
+
+/* ============================================================================
+PARSER COMPONENTS
+
+Functions for parsing pieces of a full frame, or checking frame characteristics
+*/
+
+/// Decodes a UTF-8 STOMP header name or value.
+///
+/// When `decode_escapes` is true, interprets the STOMP 1.2 sequences:
+///
+/// - `\r` as carriage return
+/// - `\n` as line feed
+/// - `\c` as colon
+/// - `\\` as backslash
+///
+/// Unknown or incomplete escape sequences produce an error.
+///
+/// When `decode_escapes` is false, backslashes are preserved literally.
+/// This is required for `CONNECT` and `CONNECTED` frames.
+///
+/// Returns an error if the input is not valid UTF-8.
+fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
+    let raw_string = String::from_utf8(buf.to_vec())?;
+
+    if decode_escapes {
+        let mut escaped = String::new();
+        let mut chars = raw_string.chars();
+
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let d = chars.next().ok_or(FrameError {
+                        kind: FrameErrorKind::MalformedString,
+                        message: format!("String {} contains invalid escape sequence", raw_string),
+                    })?;
+                    match d {
+                        'r' => escaped.push('\r'),
+                        'n' => escaped.push('\n'),
+                        'c' => escaped.push(':'),
+                        '\\' => escaped.push('\\'),
+                        _ => {
+                            return Err(FrameError {
+                                kind: FrameErrorKind::MalformedString,
+                                message: format!(
+                                    "String {} contains invalid escape sequence",
+                                    raw_string
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => escaped.push(c),
+            }
+        }
+
+        Ok(escaped)
+    } else {
+        Ok(raw_string)
+    }
+}
+
+/// Attempts to parse a STOMP command line.
+///
+/// Advances the cursor past the LF or CRLF terminator on success.
+/// Returns `Ok(None)` without advancing if no complete line exists.
+///
+/// Returns an error for invalid UTF-8 or an unrecognised command.
+fn try_parse_command(buf: &mut &[u8]) -> Result<Option<Command>> {
+    let command_bytes = match take_line(buf) {
+        Some(x) => x,
+        None => return Ok(None),
+    };
+
+    (String::from_utf8(command_bytes.to_vec())?)
+        .try_into()
+        .map(Some)
+}
+
+/// Parses a complete STOMP header line into a typed header.
+///
+/// `header_bytes` must exclude the line terminator. The first literal
+/// colon separates the header name from its value; any subsequent
+/// colons belong to the value.
+///
+/// Both parts are decoded as UTF-8, with optional STOMP escape decoding.
+/// Recognised headers are converted into typed variants; all others
+/// are retained as custom name-value pairs.
+///
+/// Returns an error for a missing separator, invalid encoding,
+/// malformed escape sequence, or invalid typed value.
+fn parse_header(header_bytes: &[u8], decode_escapes: bool) -> Result<Header> {
+    let colon = header_bytes
+        .iter()
+        .position(|&b| b == b':')
+        .ok_or(FrameError {
+            kind: FrameErrorKind::MissingExpectedByte,
+            message: "Header contains no colon separator".to_string(),
+        })?;
+
+    let key_bytes = &header_bytes[..colon];
+    let value_bytes = &header_bytes[colon + 1..];
+
+    let key = decode_header_string(key_bytes, decode_escapes)?;
+
+    match key.as_str() {
+        "message-id" => Ok(Header::MessageId(decode_header_string(
+            value_bytes,
+            decode_escapes,
+        )?)),
+        "content-length" => {
+            let value_str = decode_header_string(value_bytes, decode_escapes)?;
+            let value = value_str.parse::<usize>()?;
+            Ok(Header::ContentLength(value))
+        }
+        "heart-beat" => {
+            let value = decode_header_string(value_bytes, decode_escapes)?;
+            let (x, y) = value.split_once(',').ok_or(FrameError {
+                kind: FrameErrorKind::MalformedHeartbeat,
+                message: format!("Invalid heartbeat specification: {}", value),
+            })?;
+            Ok(Header::HeartBeat(x.parse::<u64>()?, y.parse::<u64>()?))
+        }
+        _ => Ok(Header::Custom(
+            key,
+            decode_header_string(value_bytes, decode_escapes)?,
+        )),
+    }
+}
+
+/// Attempts to extract a complete STOMP frame body.
+///
+/// If `content_length` is provided, reads exactly that many body bytes
+/// and requires a null byte immediately afterward. Embedded null bytes
+/// are permitted within a length-delimited body.
+///
+/// Otherwise, the first null byte marks the end of the body.
+///
+/// Returns `Ok(None)` if the body or its terminator is incomplete.
+/// Returns an error if the required terminator is incorrect.
+///
+/// On success, advances the cursor past the body and null terminator,
+/// returning the body without the terminator.
+fn try_parse_body(buf: &mut &[u8], content_length: Option<usize>) -> Result<Option<Bytes>> {
+    if let Some(n) = content_length {
+        if buf.len() < n {
+            return Ok(None);
+        } else {
+            let body = buf.copy_to_bytes(n);
+            // If the frame is complete, the next byte must be the terminating
+            // null; anything else is an error. However, if buf is now empty,
+            // the frame may simply be incomplete .
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            check_and_skip_byte(buf, b'\0')?;
+            return Ok(Some(body));
+        }
+    };
+
+    if let Some(n) = buf.iter().position(|&b| b == b'\0') {
+        let body = buf.copy_to_bytes(n);
+        buf.advance(1); // Consume the terminating null
+        Ok(Some(body))
+    } else {
+        Ok(None)
+    }
+}
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
