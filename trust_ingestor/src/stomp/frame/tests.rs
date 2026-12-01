@@ -1,5 +1,20 @@
 use super::*;
 
+fn assert_malformed(input: &[u8]) {
+    let mut buffer = BytesMut::from(input);
+
+    assert!(
+        parse_frame(&mut buffer).is_err(),
+        "Expected malformed input to fail: {input:?}"
+    );
+
+    assert_eq!(
+        buffer.as_ref(),
+        input,
+        "Malformed frame unexpectedly consumed input: {input:?}"
+    );
+}
+
 #[test]
 fn parses_complete_frame() {
     let mut buffer = BytesMut::from(&b"MESSAGE\nmessage-id:abc123\n\nhello\0"[..]);
@@ -396,4 +411,173 @@ fn preserves_incomplete_frame_after_leading_eols() {
 
     assert_eq!(frame.body, Bytes::from_static(b"hello"));
     assert!(buffer.is_empty());
+}
+
+#[test]
+fn rejects_invalid_commands() {
+    let cases: &[&[u8]] = &[
+        b"UNKNOWN\n\n\0",
+        b"message\n\n\0",
+        b"MESS AGE\n\n\0",
+        b"MESSAGE \n\n\0",
+        b"\rXMESSAGE\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn rejects_malformed_header_lines() {
+    let cases: &[&[u8]] = &[
+        // Missing name
+        b"MESSAGE\n:value\n\n\0",
+        // No colon separator
+        b"MESSAGE\nheader\n\n\0",
+        // A colon on the following line is not a separator
+        b"MESSAGE\nheader\nvalid:value\n\n\0",
+        // Bare CR inside a header name
+        b"MESSAGE\nbad\rname:value\n\n\0",
+        // Bare CR inside a header value
+        b"MESSAGE\nname:bad\rvalue\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn accepts_empty_header_value() {
+    let mut buffer = BytesMut::from(&b"MESSAGE\nx-empty:\n\n\0"[..]);
+
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(
+        frame.headers,
+        vec![Header::Custom("x-empty".into(), String::new())]
+    );
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn rejects_invalid_utf8_in_commands_and_headers() {
+    let cases: &[&[u8]] = &[
+        // Command
+        b"MESS\xFFAGE\n\n\0",
+        // Header name
+        b"MESSAGE\nx-\xFF:value\n\n\0",
+        // Header value
+        b"MESSAGE\nx-key:\xFF\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn accepts_non_utf8_body() {
+    let mut buffer = BytesMut::from(&b"MESSAGE\ncontent-length:3\n\n\xFF\xFE\x00\0"[..]);
+
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(frame.body.as_ref(), b"\xFF\xFE\x00");
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn rejects_invalid_header_escapes() {
+    let cases: &[&[u8]] = &[
+        // Unknown escape in value
+        b"MESSAGE\nx-key:hello\\tworld\n\n\0",
+        // Unknown escape in name
+        b"MESSAGE\nx\\tkey:value\n\n\0",
+        // Trailing backslash in value
+        b"MESSAGE\nx-key:hello\\\n\n\0",
+        // Trailing backslash in name
+        b"MESSAGE\nx-key\\:value\n\n\0",
+        // Escaped colon cannot replace literal separator
+        b"MESSAGE\nx\\ckey\\cvalue\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn decodes_escapes_in_header_names() {
+    let mut buffer = BytesMut::from(&b"MESSAGE\nx\\ckey:some\\cvalue\n\n\0"[..]);
+
+    let frame = parse_frame(&mut buffer).unwrap().unwrap();
+
+    assert_eq!(
+        frame.headers,
+        vec![Header::Custom(
+            "x:key".to_string(),
+            "some:value".to_string(),
+        )]
+    );
+}
+
+#[test]
+fn rejects_invalid_content_lengths() {
+    let cases: &[&[u8]] = &[
+        b"MESSAGE\ncontent-length:\n\n\0",
+        b"MESSAGE\ncontent-length:-1\n\n\0",
+        b"MESSAGE\ncontent-length:1.5\n\n\0",
+        b"MESSAGE\ncontent-length: 5\n\nhello\0",
+        b"MESSAGE\ncontent-length:5 \n\nhello\0",
+        b"MESSAGE\ncontent-length:999999999999999999999999999999999999999\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn rejects_invalid_heartbeat_values() {
+    let cases: &[&[u8]] = &[
+        b"CONNECTED\nheart-beat:\n\n\0",
+        b"CONNECTED\nheart-beat:1000\n\n\0",
+        b"CONNECTED\nheart-beat:,1000\n\n\0",
+        b"CONNECTED\nheart-beat:1000,\n\n\0",
+        b"CONNECTED\nheart-beat:1000,banana\n\n\0",
+        b"CONNECTED\nheart-beat:-1,1000\n\n\0",
+        b"CONNECTED\nheart-beat:1000,2000,3000\n\n\0",
+        b"CONNECTED\nheart-beat:1000, 2000\n\n\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn rejects_wrong_null_terminator_after_content_length() {
+    let cases: &[&[u8]] = &[
+        // Expected NULL, got X
+        b"MESSAGE\ncontent-length:3\n\nabcX\0",
+        // Expected NULL, got LF
+        b"MESSAGE\ncontent-length:3\n\nabc\n\0",
+        // Expected NULL, got an additional body byte
+        b"MESSAGE\ncontent-length:0\n\nx\0",
+    ];
+
+    for input in cases {
+        assert_malformed(input);
+    }
+}
+
+#[test]
+fn incomplete_length_delimited_body_is_not_malformed() {
+    let input = b"MESSAGE\ncontent-length:6\n\nab\0";
+
+    let mut buffer = BytesMut::from(&input[..]);
+
+    assert!(parse_frame(&mut buffer).unwrap().is_none());
+    assert_eq!(buffer.as_ref(), input);
 }
