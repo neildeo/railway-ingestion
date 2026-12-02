@@ -601,38 +601,34 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
 /// Otherwise, writes the UTF-8 bytes unchanged. The caller must
 /// ensure the string contains no prohibited unescaped characters.
 fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) -> Result<()> {
+    // NULL cannot appear in a STOMP header.
+    // Without escaping, CR, LF and colon are also prohibited.
+    let invalid = s
+        .bytes()
+        .any(|b| b == b'\0' || (!encode_escapes && matches!(b, b'\r' | b'\n' | b':')));
+
+    if invalid {
+        return Err(FrameError {
+            kind: FrameErrorKind::MalformedString,
+            message: format!("Header string contains invalid characters: {s:?}"),
+        });
+    }
+
     if encode_escapes {
-        for b in s.as_bytes() {
-            match *b {
-                b'\r' => {
-                    buf.extend_from_slice(b"\\r");
-                }
-                b'\n' => {
-                    buf.extend_from_slice(b"\\n");
-                }
-                b':' => {
-                    buf.extend_from_slice(b"\\c");
-                }
-                b'\\' => {
-                    buf.extend_from_slice(b"\\\\");
-                }
-                _ => buf.put_u8(*b),
+        for b in s.bytes() {
+            match b {
+                b'\r' => buf.extend_from_slice(b"\\r"),
+                b'\n' => buf.extend_from_slice(b"\\n"),
+                b':' => buf.extend_from_slice(b"\\c"),
+                b'\\' => buf.extend_from_slice(b"\\\\"),
+                _ => buf.put_u8(b),
             }
         }
-        Ok(())
     } else {
-        if b":\n\0".iter().any(|c| buf.contains(c)) {
-            return Err(FrameError {
-                kind: FrameErrorKind::MalformedString,
-                message: format!(
-                    "Provided header string {} is not escaped and contains invalid characters",
-                    String::from_utf8(buf.to_vec())?
-                ),
-            });
-        }
         buf.extend_from_slice(s.as_bytes());
-        Ok(())
     }
+
+    Ok(())
 }
 
 /// Attempts to parse a STOMP command line.
