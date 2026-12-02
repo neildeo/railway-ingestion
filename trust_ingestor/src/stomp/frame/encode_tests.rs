@@ -206,3 +206,38 @@ fn round_trips_binary_body() {
     assert_eq!(decoded, original);
     assert!(buffer.is_empty());
 }
+
+#[test]
+fn rejects_unrepresentable_headers() {
+    let cases = [
+        (
+            Command::Connect,
+            Header::Custom("login".into(), "alice\nadmin:true".into()),
+        ),
+        (
+            Command::Connect,
+            Header::Custom("bad:name".into(), "value".into()),
+        ),
+        (
+            Command::Subscribe,
+            Header::Custom("".into(), "value".into()),
+        ),
+        (
+            Command::Subscribe,
+            Header::Custom("name".into(), "bad\0value".into()),
+        ),
+    ];
+
+    for (command, header) in cases {
+        let frame = Frame {
+            command,
+            headers: vec![header],
+            body: Bytes::new(),
+        };
+
+        assert!(
+            encode_frame(&frame).is_err(),
+            "Expected invalid header to be rejected: {frame:?}"
+        );
+    }
+}

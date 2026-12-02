@@ -168,7 +168,7 @@ impl Header {
         match self {
             Header::MessageId(s) => {
                 buf.extend_from_slice("message-id:".as_bytes());
-                encode_header_string(s, buf, encode_escapes);
+                encode_header_string(s, buf, encode_escapes)?;
                 buf.put_u8(b'\n');
                 Ok(())
             }
@@ -187,9 +187,15 @@ impl Header {
                 Ok(())
             }
             Header::Custom(k, v) => {
-                encode_header_string(k, buf, encode_escapes);
+                if k.is_empty() {
+                    return Err(FrameError {
+                        kind: FrameErrorKind::MalformedHeader,
+                        message: "Custom header key cannot be blank".to_string(),
+                    });
+                }
+                encode_header_string(k, buf, encode_escapes)?;
                 buf.put_u8(b':');
-                encode_header_string(v, buf, encode_escapes);
+                encode_header_string(v, buf, encode_escapes)?;
                 buf.put_u8(b'\n');
                 Ok(())
             }
@@ -594,7 +600,7 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
 ///
 /// Otherwise, writes the UTF-8 bytes unchanged. The caller must
 /// ensure the string contains no prohibited unescaped characters.
-fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) {
+fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) -> Result<()> {
     if encode_escapes {
         for b in s.as_bytes() {
             match *b {
@@ -613,8 +619,19 @@ fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) {
                 _ => buf.put_u8(*b),
             }
         }
+        Ok(())
     } else {
+        if b":\n\0".iter().any(|c| buf.contains(c)) {
+            return Err(FrameError {
+                kind: FrameErrorKind::MalformedString,
+                message: format!(
+                    "Provided header string {} is not escaped and contains invalid characters",
+                    String::from_utf8(buf.to_vec())?
+                ),
+            });
+        }
         buf.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 }
 
