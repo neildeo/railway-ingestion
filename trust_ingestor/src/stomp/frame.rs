@@ -2,15 +2,16 @@ use std::{num::ParseIntError, string::FromUtf8Error};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-/// A decoded STOMP protocol frame.
+/// A STOMP protocol frame.
 ///
-/// Contains the frame's command, ordered headers, and body.
-/// Headers retain their original order, including duplicate names.
+/// Contains a command, ordered headers, and a binary body.
+/// Headers preserve their order, including duplicates.
 ///
-/// The body contains the raw payload bytes, excluding the terminating
+/// The body contains raw payload bytes, excluding the terminating
 /// null byte. It is not interpreted as text or JSON.
 ///
-/// Frames are produced by [`parse_frame`].
+/// Frames can be decoded using [`parse_frame`] and encoded using
+/// [`encode_frame`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     command: Command,
@@ -30,7 +31,7 @@ const MAX_HEADERS: usize = 100;
 const MAX_HEADER_SECTION_SIZE: usize = 32 * 1024;
 const MAX_BODY_SIZE: usize = 1024 * 1024;
 
-/// An error encountered while decoding a STOMP frame.
+/// An error encountered while encoding or decoding a STOMP frame.
 ///
 /// Represents malformed input, such as invalid UTF-8, an unrecognised
 /// command, an invalid header value, or an unexpected delimiter.
@@ -86,7 +87,7 @@ impl From<ParseIntError> for FrameError {
 
 type Result<T> = std::result::Result<T, FrameError>;
 
-/// STOMP commands currently recognised by the frame decoder.
+/// STOMP commands currently recognised by the frame implementation.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Message,
@@ -99,14 +100,22 @@ enum Command {
 
 impl Command {
     fn write_command(&self, buf: &mut BytesMut) {
-        buf.extend_from_slice(self.into());
+        buf.extend_from_slice(self.as_bytes());
         buf.put_u8(b'\n');
     }
 
     fn requires_escapes(&self) -> bool {
+        !matches!(self, Command::Connect | Command::Connected)
+    }
+
+    fn as_bytes(&self) -> &'static [u8] {
         match self {
-            Command::Connect | Command::Connected => false,
-            _ => true,
+            Command::Message => "MESSAGE".as_bytes(),
+            Command::Connect => "CONNECT".as_bytes(),
+            Command::Connected => "CONNECTED".as_bytes(),
+            Command::Subscribe => "SUBSCRIBE".as_bytes(),
+            Command::Ack => "ACK".as_bytes(),
+            Command::Disconnect => "DISCONNECT".as_bytes(),
         }
     }
 }
@@ -130,20 +139,12 @@ impl TryFrom<String> for Command {
     }
 }
 
-impl From<&Command> for &[u8] {
-    fn from(value: &Command) -> Self {
-        match value {
-            Command::Message => "MESSAGE".as_bytes(),
-            Command::Connect => "CONNECT".as_bytes(),
-            Command::Connected => "CONNECTED".as_bytes(),
-            Command::Subscribe => "SUBSCRIBE".as_bytes(),
-            Command::Ack => "ACK".as_bytes(),
-            Command::Disconnect => "DISCONNECT".as_bytes(),
-        }
-    }
-}
-
-/// Decoded STOMP headers, including unrecognised extension headers.
+/// STOMP headers, including arbitrary extension headers.
+///
+/// Recognised headers have typed variants; other headers are
+/// represented as name-value pairs.
+///
+/// Header order and duplicates are preserved by `Frame`.
 #[derive(Debug, PartialEq, Eq)]
 enum Header {
     MessageId(String),
@@ -153,6 +154,16 @@ enum Header {
 }
 
 impl Header {
+    /// Appends a header and its LF terminator to the output buffer.
+    ///
+    /// Writes recognised headers using their canonical wire names.
+    /// Custom header names and values are escaped according to STOMP 1.2
+    /// when `encode_escapes` is true.
+    ///
+    /// Escaping is disabled for CONNECT and CONNECTED frames.
+    ///
+    /// Returns an error if a header cannot be represented without
+    /// violating the framing syntax.
     fn write_header(&self, buf: &mut BytesMut, encode_escapes: bool) -> Result<()> {
         match self {
             Header::MessageId(s) => {
@@ -258,7 +269,7 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
 
     // The STOMP protocol specifies that for certain commands, we shouldn't
     // use escape sequences in headers.
-    let decode_escapes = !matches!(command, Command::Connect | Command::Connected);
+    let decode_escapes = command.requires_escapes();
 
     let mut headers = Vec::new();
     let mut header_section_size = 0usize;
@@ -326,7 +337,31 @@ pub fn parse_frame(buf: &mut BytesMut) -> Result<Option<Frame>> {
     }))
 }
 
-/// Serialise frame to a Bytes buffer
+/// Encodes a STOMP frame into its wire representation.
+///
+/// Writes the command, ordered headers, an empty line, the raw body,
+/// and a terminating null byte.
+///
+/// Header names and values use STOMP 1.2 escaping, except for CONNECT
+/// and CONNECTED frames.
+///
+/// # Validation
+///
+/// If a content-length header is present, its value must equal the
+/// body length in bytes.
+///
+/// If no content-length header is present, the body must not contain
+/// a null byte, since that would terminate the frame prematurely.
+///
+/// Invalid header representations are rejected.
+///
+/// This function does not validate command-specific required headers,
+/// permitted frame directions, or STOMP session state.
+///
+/// # Returns
+///
+/// Returns the encoded frame as immutable `Bytes`, or a `FrameError`
+/// if the frame cannot be represented correctly.
 pub fn encode_frame(frame: &Frame) -> Result<Bytes> {
     let mut buf = BytesMut::new();
     let encode_escapes = frame.command.requires_escapes();
@@ -552,6 +587,13 @@ fn decode_header_string(buf: &[u8], decode_escapes: bool) -> Result<String> {
     }
 }
 
+/// Appends a STOMP header string to the output buffer.
+///
+/// When escaping is enabled, replaces CR, LF, colon and backslash
+/// with their STOMP 1.2 escape sequences.
+///
+/// Otherwise, writes the UTF-8 bytes unchanged. The caller must
+/// ensure the string contains no prohibited unescaped characters.
 fn encode_header_string(s: &str, buf: &mut BytesMut, encode_escapes: bool) {
     if encode_escapes {
         for b in s.as_bytes() {
