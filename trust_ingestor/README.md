@@ -12,8 +12,10 @@ The application is deliberately **not responsible for interpreting railway movem
 
 ## Core decisions
 
-- Implement STOMP directly over TCP/TLS using Tokio, rather than adopting a STOMP client library.
-- Use separate supervisors for the STOMP connection and BigQuery connection, keeping network receiving independent of persistence operations.
+
+- Implement STOMP directly over a Tokio TCP byte stream, adding TLS if required by the endpoint, rather than adopting a STOMP client library.
+- Keep STOMP framing independent of client/server roles. Separate the session coordinator, reader and writer so that protocol decisions are independent of byte transport.
+- Expose a small, encapsulated STOMP client API for connection, subscription, message reception, acknowledgement and disconnection.
 - Use STOMP 1.2 individual acknowledgements (`client-individual`).
 - Store one BigQuery row per TRUST event, with one STOMP `MESSAGE` providing a logical batch of rows.
 - Use the BigQuery Storage Write API default stream with at-least-once ingestion semantics.
@@ -34,7 +36,8 @@ Owns process startup and shutdown.
 
 Responsibilities:
 
-- Load configuration and retrieve Network Rail credentials from GCP Secret Manager.
+
+- Load application configuration and Network Rail credentials. Support local development using an untracked `.env` file and deployment using GCP Secret Manager.
 - Initialise structured logging.
 - Construct shared adapters and communication channels.
 - Start and monitor top-level supervisors.
@@ -42,41 +45,64 @@ Responsibilities:
 
 The application uses Application Default Credentials on Google Cloud. Its runtime service account already has Secret Manager access.
 
+
 ### `stomp`
 
-Owns the STOMP protocol and TCP/TLS connection.
+Owns STOMP framing, protocol decisions and connection management.
 
-Responsibilities:
+The implementation separates three responsibilities.
 
-- Establish the TLS transport and perform the STOMP handshake.
-- Negotiate protocol version and heartbeats.
-- Subscribe to the relevant Network Rail topic.
-- Parse frames from the TCP byte stream.
-- Receive `MESSAGE` frames and publish complete deliveries to the processing pipeline.
-- Send acknowledgements requested by the pipeline.
-- Detect transport errors, heartbeat failures and disconnections.
+**Session coordinator**
 
-The STOMP reader must remain responsive while persistence is underway.
+- Own STOMP session state and all protocol decisions.
+- Perform the `CONNECT` / `CONNECTED` handshake and negotiate heartbeats.
+- Establish subscriptions and track requested receipts.
+- Decide when heartbeats, acknowledgements and protocol frames should be sent.
+- Coordinate graceful disconnection and session termination.
+- Expose a small client API to the rest of the application.
 
-The outbound writer has exclusive responsibility for writing protocol frames to the connection.
+**Reader**
 
-STOMP parsing must handle framing across arbitrary TCP reads, including frame delimiters, optional `content-length`, header escaping, multiple frames per read and heartbeat bytes.
+- Read bytes from the connection.
+- Incrementally decode STOMP frames, handling arbitrary read boundaries.
+- Report complete frames and observed incoming-byte activity.
+- Report transport closure, read failures and framing errors.
+- Remain independent of protocol decisions and application persistence.
+
+**Writer**
+
+- Exclusively own writing to the connection.
+- Encode and transmit frames requested by the coordinator.
+- Transmit heartbeat bytes when instructed.
+- Report successful write completion and transport errors.
+- Remain independent of protocol decisions and application persistence.
+
+The reader and writer operate on a byte-stream abstraction, without needing to distinguish TCP from TLS after connection establishment.
+
+Observed I/O activity must be timestamped when it occurs, rather than when the coordinator subsequently receives its notification. Monotonic time is used for heartbeat deadlines and elapsed-time measurements.
+
+The coordinator owns the connection-level protocol lifecycle. It does not interpret TRUST payloads or decide whether persistence has succeeded.
+
+The reader must remain responsive while persistence operations are underway.
+
 
 ### `stomp` supervisor
 
-Owns the lifecycle of a STOMP session.
+Owns recovery and replacement of STOMP sessions.
 
 Responsibilities:
 
-- Establish a session.
-- Monitor its reader, writer and heartbeat responsibilities.
-- Tear down unhealthy sessions.
-- Reconnect with an appropriate retry strategy.
-- Ensure acknowledgements cannot be sent on the wrong session.
+- Create new sessions using the STOMP client implementation.
+- Detect session termination caused by transport errors, heartbeat failures or protocol failures.
+- Tear down failed sessions and reconnect using an appropriate retry strategy.
+- Distinguish retryable failures from failures requiring intervention.
+- Ensure acknowledgements cannot be sent on a replacement session using identifiers from a previous session.
 
 A session is disposable. The process must survive normal connection failures.
 
-A stable subscription identity may be required across reconnects, but broker-specific subscription durability and redelivery semantics must be verified rather than assumed.
+Automatic reconnection belongs to the supervisor, not to the individual STOMP session. A session must nevertheless detect failures and terminate cleanly.
+
+A stable subscription identity may be required across reconnects, but broker-specific durability and redelivery semantics must be verified rather than assumed.
 
 ### `trust` / `model`
 
@@ -222,22 +248,29 @@ A BigQuery failure does not automatically restart STOMP. A STOMP failure does no
 
 If persistence succeeds after the original STOMP session has ended, the write remains valid, but its acknowledgement cannot be transferred to the replacement session.
 
+
 ## STOMP heartbeats and reconnection
 
-STOMP heartbeats are a protocol responsibility and are separate from application event traffic.
+STOMP heartbeats belong to the connection lifecycle and must operate independently of subscriptions and application message processing.
 
-During connection establishment, the client and broker negotiate heartbeat intervals.
+The session coordinator negotiates heartbeat intervals during `CONNECT` / `CONNECTED` and owns all heartbeat decisions and deadlines.
 
 The implementation must:
 
 - Advertise supported outgoing and incoming heartbeat intervals.
-- Send heartbeat bytes during periods without outgoing frames when required by the negotiated interval.
-- Treat incoming STOMP frames and heartbeat bytes as connection activity.
-- Detect an unresponsive broker using an appropriate timeout and tolerance.
-- Reconnect after connection or heartbeat failure.
-- Avoid sending ACKs after the originating connection is no longer valid.
+- Calculate the negotiated intervals in each direction.
+- Send heartbeat bytes during periods without outgoing traffic when required.
+- Treat any incoming bytes as connection activity, even when no complete STOMP frame has been decoded.
+- Observe successful outgoing writes when evaluating heartbeat requirements.
+- Use monotonic timestamps for activity measurements and deadlines.
+- Apply an appropriate tolerance when detecting missed incoming heartbeats.
+- Terminate the session cleanly on heartbeat timeout or transport failure.
 
-A heartbeat is not a normal STOMP frame; the parser and session logic must handle it accordingly.
+Heartbeat decisions belong to the coordinator. The reader and writer provide observations and execute instructions; they do not independently negotiate or schedule heartbeats.
+
+Automatic reconnection, retry intervals and backoff belong to the STOMP supervisor and are implemented separately.
+
+Acknowledgement identifiers are session-scoped and must never be reused on a replacement connection.
 
 ### Broker-specific assumptions requiring verification
 
@@ -266,49 +299,87 @@ Cover deterministic behaviour:
 - Raw-row construction.
 - Persistence routing decisions.
 
+
 ### Local asynchronous integration tests
 
-Use Tokio's asynchronous test runtime and a local fake STOMP broker.
+Use Tokio's asynchronous test runtime to exercise connection, session and transport behaviour.
 
-Verify:
+Use controlled local byte streams or a fake STOMP broker where they provide useful deterministic tests, particularly for:
 
-- Connection handshake and subscription.
-- Delivery of known frames.
-- Heartbeat negotiation and timeout detection.
-- Connection interruption and recovery.
-- Acknowledgement only after confirmed persistence.
-- No acknowledgement on failure.
-- In-flight writes when a connection closes.
+- Fragmented frame reception and multiple frames per read.
+- Read and write failures.
+- Heartbeat activity and timeouts.
+- Receipt matching and session-state transitions.
+- Graceful shutdown and outstanding acknowledgements.
 
-Use fake storage adapters to simulate successful, slow, failed and unavailable persistence.
+Tests should use the real session implementation with external dependencies substituted at clearly defined boundaries.
 
-Tests should also exercise bounded queues and concurrency limits, ensuring failure does not produce unbounded work.
+Avoid extensive mock-broker infrastructure before testing the implementation against the real Network Rail service.
+
+As ingestion and persistence functionality is introduced, extend testing to cover processing concurrency, acknowledgement safety, bounded queues and failure recovery.
 
 ### Live integration tests
 
-Opt-in tests against Network Rail and Google Cloud.
+Implement opt-in tests against the real Network Rail STOMP service early in development.
 
-These verify real connectivity, authentication, broker behaviour and persistence APIs.
+Milestone 1 must verify authentication, handshake, negotiated heartbeats, connection stability and graceful disconnection.
 
-They must not be part of ordinary PR unit-test execution.
+Milestone 2 must verify subscription establishment, receipt confirmation, message reception, acknowledgements and graceful draining.
+
+Use these tests to establish broker-specific behaviour rather than relying exclusively on assumptions from the STOMP specification or simulated broker responses.
+
+Initial local tests may read credentials from an untracked `.env` file. Never commit credentials or expose them in logs.
+
+Later live integration tests will cover Google Cloud persistence APIs and operational deployment.
+
+Live tests must not run as part of ordinary PR unit-test execution.
 
 ## Implementation milestones
 
 Each milestone should leave behind a working, independently testable component.
 
-### 1. STOMP protocol implementation
+### 1. Live STOMP connection lifecycle
 
-Implement the STOMP frame parser and serialiser, TCP/TLS transport, handshake and subscription.
+Build a STOMP frame parser and serialiser, as well as a networking/coordination layer, to establish a functioning connection to the real Network Rail server.
 
-**Acceptance:** local fake-broker tests demonstrate a complete protocol exchange.
+Scope:
 
-### 2. Live STOMP connectivity and lifecycle
+- Establish the TCP connection, with TLS if required by the endpoint.
+- Perform the `CONNECT` / `CONNECTED` handshake.
+- Negotiate and operate STOMP heartbeats in both directions.
+- Monitor incoming byte activity, including incomplete frames.
+- Detect TCP disconnections and heartbeat timeouts, terminating the session cleanly.
+- Implement graceful `DISCONNECT`, requesting and awaiting a receipt.
+- Expose the connection lifecycle through a small, encapsulated client API.
 
-Retrieve credentials, connect to Network Rail, receive live messages, implement heartbeat handling and reconnection, and emit controlled INFO-level summaries.
+The session coordinator makes protocol decisions. The reader and writer handle byte transport, framing and reporting observed I/O activity. Heartbeat deadlines use monotonic time and actual I/O observations, not merely when operations were requested.
 
-**Acceptance:** live messages can be received and inspected without storing domain data.
+A subscription is not required for this milestone. Automatic reconnection remains the responsibility of a later supervisor.
 
-This milestone is diagnostic, not reliable ingestion. Its temporary ACK policy must be explicit.
+Local development may use credentials from an untracked `.env` file. Integration with GCP Secret Manager remains part of cloud deployment.
+
+**Acceptance:** an opt-in test establishes a live authenticated Network Rail connection, maintains an unsubscribed session using negotiated heartbeats, handles an unexpected connection drop without hanging, and disconnects gracefully.
+
+### 2. Live subscription and diagnostic message lifecycle
+
+Extend the functioning client with subscription management and basic message handling.
+
+Scope:
+
+- Establish a durable subscription using the broker-specific identifiers required by Network Rail.
+- Request and verify a `RECEIPT` for `SUBSCRIBE`.
+- Receive and expose complete `MESSAGE` frames.
+- Acknowledge received messages using STOMP 1.2 `client-individual` ACKs.
+- Implement basic graceful draining: stop handing new deliveries to the diagnostic consumer, acknowledge deliveries already received, then disconnect.
+- Expose subscription, message reception, acknowledgement and disconnection through the client API.
+
+For this milestone, acknowledgements are issued without waiting for BigQuery or GCS persistence. **This is explicitly a diagnostic policy, not reliable ingestion.** A crash after acknowledgment may lose messages permanently.
+
+Persistence-gated acknowledgements will replace this temporary behaviour when the ingestion pipeline is integrated.
+
+Verify durable subscription setup and relevant broker behaviour against the real Network Rail service rather than assuming details from the STOMP specification.
+
+**Acceptance:** an opt-in live test subscribes successfully, receives and reports message summaries, acknowledges messages, and performs a bounded graceful drain before disconnection.
 
 ### 3. Internal data model
 
@@ -322,7 +393,7 @@ Design the corresponding BigQuery raw schema.
 
 ### 4. Concurrent processing and acknowledgement
 
-Implement the bounded message channel, process-owned persistence coordination, session-scoped ACK handling and concurrency control.
+Implement the bounded message channel, process-owned persistence coordination, and concurrency control. Build on the existing ACK strategy to ensure ACKs are sent only once data is processed.
 
 Use a fake persistence adapter initially.
 
